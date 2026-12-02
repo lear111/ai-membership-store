@@ -27,6 +27,7 @@ export async function mutation<T>(
   operation: string,
   input: unknown,
   action: (tx: Prisma.TransactionClient) => Promise<T>,
+  beforeLookup?: (tx: Prisma.TransactionClient) => Promise<void>,
 ): Promise<T> {
   const requestHash = hash(canonical({ operation, input }))
   const keyHash = key ? hash(key) : undefined
@@ -46,6 +47,7 @@ export async function mutation<T>(
   }
   try {
     return await transaction(db, async (tx) => {
+      await beforeLookup?.(tx)
       const previous = await lookup(tx)
       if (previous) return replay(previous)
       const result = JSON.parse(JSON.stringify(await action(tx))) as T

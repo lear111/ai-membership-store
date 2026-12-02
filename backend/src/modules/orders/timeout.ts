@@ -2,7 +2,11 @@ import type { PrismaClient } from '../../generated/prisma/client.ts'
 import { transaction } from '../../db/transaction.ts'
 import type { SweepObserver } from '../../http/operational-status.ts'
 import { startExpiryScheduler } from '../subscriptions/scheduler.ts'
-import { cancelLockedOrder, cancellationSelect } from './cancel.ts'
+import {
+  cancelLockedOrder,
+  cancellationSelect,
+  timeoutOrderWhere,
+} from './cancel.ts'
 
 export type TimeoutResult = {
   scanned: number
@@ -13,10 +17,7 @@ export function orderTimeoutService(database: PrismaClient) {
   return async (): Promise<TimeoutResult> => {
     const candidates = await database.$queryRaw<{ id: string }[]>`
       SELECT id FROM \`Order\`
-      WHERE hidden = FALSE AND source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')
-        AND paymentStatus IN ('UNPAID','PENDING_VERIFICATION') AND fulfillmentStatus = 'NOT_STARTED'
-        AND cancelledAt IS NULL AND paidAt IS NULL AND paymentConfirmedAt IS NULL AND fulfilledAt IS NULL
-        AND createdAt <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)
+      WHERE ${timeoutOrderWhere}
       ORDER BY createdAt ASC, id ASC LIMIT 100
     `
     const result = { scanned: candidates.length, cancelled: 0, failed: 0 }
@@ -25,10 +26,7 @@ export function orderTimeoutService(database: PrismaClient) {
         const cancelled = await transaction(database, async (tx) => {
           const locked = await tx.$queryRaw<{ id: string }[]>`
             SELECT id FROM \`Order\` WHERE id = ${id}
-              AND hidden = FALSE AND source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')
-              AND paymentStatus IN ('UNPAID','PENDING_VERIFICATION') AND fulfillmentStatus = 'NOT_STARTED'
-              AND cancelledAt IS NULL AND paidAt IS NULL AND paymentConfirmedAt IS NULL AND fulfilledAt IS NULL
-              AND createdAt <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)
+              AND ${timeoutOrderWhere}
             FOR UPDATE SKIP LOCKED
           `
           if (locked.length === 0) return false
