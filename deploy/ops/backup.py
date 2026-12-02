@@ -107,7 +107,9 @@ def release_migrations(directory):
 def migration_checksums(scripts):
     # A historical restore uses the operations archive for that backup's release.
     t25 = "20261124000000_customer_invitation_registration"
-    if len(scripts) != (15 if t25 in scripts else 14):
+    additions = [t25, "20261201000000_customer_renewal_order_creator", "20261202000000_renewal_lifecycle"]
+    present = [name for name in additions if name in scripts]
+    if present != additions[:len(present)] or len(scripts) != 14 + len(present):
         raise Failure("OPERATIONS_MIGRATIONS_MISSING")
     migrations = {}
     for name, sql in scripts.items():

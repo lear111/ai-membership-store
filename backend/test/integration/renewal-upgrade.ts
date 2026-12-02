@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { createDatabase } from '../../src/db/client.ts'
 import { releaseMigrations } from '../../src/db/bootstrap-migrations.ts'
-import { buildOrderSnapshot } from '../../src/modules/orders/revisions.ts'
-import { businessSnapshot } from './order-source-support.ts'
+import {
+  orderRevisionSelect,
+  buildOrderSnapshot,
+} from '../../src/modules/orders/revisions.ts'
+import { orderDeadline } from '../../src/modules/orders/dto.ts'
 import { renewalFixture } from './renewal-fixture.ts'
 import { integrationEnvironment } from './support.ts'
 
 const db = createDatabase(integrationEnvironment().DATABASE_URL)
 const [phase, path] = process.argv.slice(2)
-const newMigration = '20261201000000_customer_renewal_order_creator'
+const newMigration = '20261202000000_renewal_lifecycle'
 assert.ok(path && (phase === 'before' || phase === 'after'))
 
 async function snapshot() {
@@ -27,7 +30,7 @@ async function snapshot() {
   `
   const expected = releaseMigrations()
   if (phase === 'before') expected.delete(newMigration)
-  assert.equal(history.length, phase === 'before' ? 15 : 16)
+  assert.equal(history.length, phase === 'before' ? 16 : 17)
   assert.deepEqual(
     history.map((row) => row.name).sort(),
     [...expected.keys()].sort(),
@@ -49,10 +52,16 @@ async function snapshot() {
   const creator = checks.find((row) => row.name === 'Order_creator_check')
   assert(creator)
   const metadata = {
-    checks: checks.filter((row) => row.name !== creator.name),
+    checks: checks.filter(
+      (row) =>
+        ![
+          'Order_no_payment_required_check',
+          'Order_renewal_deadline_check',
+        ].includes(row.name),
+    ),
     triggers: await db.$queryRaw`
       SELECT TRIGGER_NAME, EVENT_MANIPULATION, ACTION_TIMING, ACTION_ORDER, ACTION_STATEMENT, DEFINER
-      FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()
+      FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME NOT IN ('Order_require_renewal_deadline','Order_freeze_renewal_deadline','OrderRevision_renewal_deadline_insert')
       ORDER BY EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_ORDER
     `,
     indexes: await db.$queryRaw`
@@ -69,7 +78,13 @@ async function snapshot() {
   return {
     creator: creator.clause,
     history: history.filter((row) => row.name !== newMigration),
-    business: await businessSnapshot(db),
+
+    orders: await db.order.findMany({
+      select: { ...orderRevisionSelect, renewalDeadlineAt: false },
+      orderBy: { id: 'asc' },
+    }),
+    events: await db.orderEvent.findMany({ orderBy: { id: 'asc' } }),
+    subscriptions: await db.subscription.findMany({ orderBy: { id: 'asc' } }),
     revisions: await db.orderRevision.findMany({ orderBy: { id: 'asc' } }),
     metadata,
   }
@@ -78,16 +93,31 @@ async function snapshot() {
 try {
   if (phase === 'before') {
     const fixture = await renewalFixture(db)
-    await assert.rejects(
-      db.order.create({ data: fixture.orderData() }),
-      /Order_creator_check/,
-    )
+    // Version 16 has no deadline column. Select only fields known to that client.
+    const legacy = { ...fixture.orderData(), renewalDeadlineAt: undefined }
+    const legacySelect = {
+      ...orderRevisionSelect,
+      renewalDeadlineAt: false,
+    } as const
+    const customer = await db.order.create({
+      data: legacy,
+      select: legacySelect,
+    })
     const when = new Date('2028-02-01T00:00:00Z')
     const ordinary = await db.order.create({
-      data: fixture.orderData({ subscriptionId: null, kind: 'INITIAL' }),
+      data: {
+        ...legacy,
+        orderNo: randomUUID(),
+        subscriptionId: null,
+        kind: 'INITIAL',
+      },
+      select: legacySelect,
     })
     const historical = await db.order.create({
-      data: fixture.orderData({
+      select: legacySelect,
+      data: {
+        ...legacy,
+        orderNo: randomUUID(),
         source: 'SYSTEM_RENEWAL',
         hidden: true,
         createdByUserId: null,
@@ -108,9 +138,9 @@ try {
         renewalRequestHash: createHash('sha256')
           .update('synthetic-request')
           .digest('hex'),
-      }),
+      },
     })
-    for (const order of [ordinary, historical]) {
+    for (const order of [ordinary, historical, customer]) {
       const actorType = order.hidden ? 'SYSTEM' : 'USER'
       const actorUserId = order.createdByUserId
       await db.orderRevision.create({
@@ -118,7 +148,14 @@ try {
           orderId: order.id,
           version: 1,
           snapshotSchemaVersion: 1,
-          snapshotJson: buildOrderSnapshot(order),
+          snapshotJson: (() => {
+            const snapshot = buildOrderSnapshot({
+              ...order,
+              renewalDeadlineAt: null,
+            })
+            delete snapshot.order.renewalDeadlineAt
+            return snapshot
+          })(),
           actorType,
           actorUserId,
         },
@@ -147,18 +184,25 @@ try {
   if (phase === 'before') writeFileSync(path, JSON.stringify(fingerprint))
   else {
     const previous = JSON.parse(readFileSync(path, 'utf8'))
-    assert.notEqual(
+    assert.equal(
       fingerprint.creator,
       previous.creator,
-      'Expected the creator CHECK to change',
+      'Creator CHECK must remain intact',
     )
     assert.equal(
       fingerprint.unchanged,
       previous.unchanged,
       'Migration changed existing records, migration history or protected metadata',
     )
+    const old = await db.order.findFirstOrThrow({
+      where: { source: 'USER', kind: 'RENEWAL' },
+      include: { subscription: true },
+    })
+    assert.equal(old.renewalDeadlineAt, null)
+    assert.equal(+orderDeadline(old).expiresAt, +old.createdAt + 86400000)
+    assert.notEqual(+orderDeadline(old).expiresAt, +old.subscription!.expiresAt)
     console.info(
-      '15-to-16 upgrade preserved populated business rows, checks, triggers, indexes, foreign keys and all prior migration checksums.',
+      '16-to-17 upgrade preserved populated business rows, checks, triggers, indexes, foreign keys and all prior migration checksums.',
     )
   }
 } finally {

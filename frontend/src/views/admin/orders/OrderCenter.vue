@@ -34,6 +34,7 @@ const tabs = [
   { value: 'PENDING_VERIFICATION', label: '待核实付款' },
   { value: 'PROCESSING', label: '待履约' },
   { value: 'COMPLETED', label: '已完成' },
+  { value: 'EXPIRED', label: '已到期，待核对' },
   { value: 'CANCELLED', label: '已取消' },
   { value: 'REFUNDED', label: '已退款' },
 ]
@@ -77,7 +78,7 @@ function chooseTab(value: string) {
   fulfillmentStatus.value = ''
   if (['UNPAID', 'PENDING_VERIFICATION', 'REFUNDED'].includes(value))
     paymentStatus.value = value
-  if (['PROCESSING', 'COMPLETED', 'CANCELLED'].includes(value))
+  if (['PROCESSING', 'COMPLETED', 'CANCELLED', 'EXPIRED'].includes(value))
     fulfillmentStatus.value = value
   void load(true)
 }

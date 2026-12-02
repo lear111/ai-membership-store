@@ -1,4 +1,6 @@
 import type { PrismaClient } from '../../generated/prisma/client.ts'
+import { Prisma } from '../../generated/prisma/client.ts'
+import { expireLockedRenewal, renewalDue } from './expire-renewal.ts'
 import { transaction } from '../../db/transaction.ts'
 import type { SweepObserver } from '../../http/operational-status.ts'
 import { startExpiryScheduler } from '../subscriptions/scheduler.ts'
@@ -8,8 +10,10 @@ import {
   timeoutOrderWhere,
 } from './cancel.ts'
 
+const due = Prisma.sql`((${timeoutOrderWhere}) OR (${renewalDue}))`
 export type TimeoutResult = {
   scanned: number
+  expired?: number
   cancelled: number
   failed: number
 }
@@ -17,16 +21,20 @@ export function orderTimeoutService(database: PrismaClient) {
   return async (): Promise<TimeoutResult> => {
     const candidates = await database.$queryRaw<{ id: string }[]>`
       SELECT id FROM \`Order\`
-      WHERE ${timeoutOrderWhere}
+      WHERE ${due}
       ORDER BY createdAt ASC, id ASC LIMIT 100
     `
-    const result = { scanned: candidates.length, cancelled: 0, failed: 0 }
+    const result: TimeoutResult = {
+      scanned: candidates.length,
+      cancelled: 0,
+      failed: 0,
+    }
     for (const { id } of candidates) {
       try {
         const cancelled = await transaction(database, async (tx) => {
           const locked = await tx.$queryRaw<{ id: string }[]>`
             SELECT id FROM \`Order\` WHERE id = ${id}
-              AND ${timeoutOrderWhere}
+              AND ${due}
             FOR UPDATE SKIP LOCKED
           `
           if (locked.length === 0) return false
@@ -34,6 +42,10 @@ export function orderTimeoutService(database: PrismaClient) {
             where: { id },
             select: cancellationSelect,
           })
+          if (order.renewalDeadlineAt) {
+            await expireLockedRenewal(tx, id)
+            return 'expired' as const
+          }
           await cancelLockedOrder(tx, order, {
             type: 'SYSTEM',
             id: null,
@@ -41,7 +53,8 @@ export function orderTimeoutService(database: PrismaClient) {
           })
           return true
         })
-        if (cancelled) result.cancelled++
+        if (cancelled === 'expired') result.expired = (result.expired ?? 0) + 1
+        else if (cancelled) result.cancelled++
       } catch {
         // No private record values/driver errors in logs. One row cannot poison
         // the rest of the batch; a later minute retries its entire transaction.

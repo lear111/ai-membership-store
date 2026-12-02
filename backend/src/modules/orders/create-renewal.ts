@@ -11,6 +11,8 @@ import { mutation } from '../subscriptions/idempotency.ts'
 import { id } from '../users/schemas.ts'
 import { cancelLockedOrder, cancellationSelect } from './cancel.ts'
 import { creationKey } from './create-schemas.ts'
+import { canonicalBillingTimezone } from './service-period.ts'
+import { expireLockedRenewal } from './expire-renewal.ts'
 import { orderDeadline } from './dto.ts'
 import { insertWithOrderNumber } from './order-number.ts'
 import { hasConfirmedFullPayment, lockedPaymentFacts } from './payment-facts.ts'
@@ -36,7 +38,7 @@ function renewalResponse(
       fulfillmentStatus: order.fulfillmentStatus,
       createdAt: order.createdAt.toISOString(),
       expiresAt:
-        order.paymentStatus === 'NOT_REQUIRED'
+        order.paymentStatus === 'NOT_REQUIRED' && !order.renewalDeadlineAt
           ? null
           : orderDeadline(order, order.createdAt).expiresAt.toISOString(),
     },
@@ -88,6 +90,15 @@ async function resolveRenewal(
     where: { id: targetId },
     select: {
       expiresAt: true,
+      status: true,
+      billingAnchorAt: true,
+      billingRevision: true,
+      billingTimezone: true,
+      currentPeriodStartAt: true,
+      currentPeriodEndAt: true,
+      earlyRenewalUsed: true,
+      earlyRenewedPeriodStartAt: true,
+      earlyRenewalOrderId: true,
       renewalPriceFen: true,
       termSnapshot: true,
       servicePeriodUnitSnapshot: true,
@@ -135,6 +146,24 @@ async function resolveRenewal(
     })
     if (order.userId !== actorId || order.productId !== subscription.productId)
       throw new ApiError(409, 'RENEWAL_ORDER_CONFLICT', '续费订单关联不一致')
+    if (
+      order.renewalDeadlineAt &&
+      order.fulfillmentStatus !== 'CANCELLED' &&
+      order.paymentStatus !== 'REFUND_PENDING'
+    ) {
+      if (order.fulfillmentStatus === 'EXPIRED')
+        return renewalResponse(order, targetId)
+      const [{ now }] = await tx.$queryRaw<
+        { now: Date }[]
+      >`SELECT UTC_TIMESTAMP(3) AS now`
+      if (now >= order.renewalDeadlineAt) {
+        const expired =
+          expectedAmountFen === null
+            ? { ...order, fulfillmentStatus: 'EXPIRED' as const }
+            : await expireLockedRenewal(tx, order.id)
+        return renewalResponse(expired, targetId)
+      }
+    }
     if (order.paymentStatus === 'REFUND_PENDING')
       throw new ApiError(409, 'RENEWAL_REFUND_PENDING', '请等待原续费订单退款')
     if (
@@ -203,8 +232,60 @@ async function resolveRenewal(
     throw new ApiError(
       409,
       'RENEWAL_PERIOD_UNAVAILABLE',
-      '订阅缺少结构化续费周期',
+      '订阅缺少结构化续费周期，请联系商家',
     )
+  const [{ createdAt }] = await tx.$queryRaw<{ createdAt: Date }[]>`
+    SELECT UTC_TIMESTAMP(3) AS createdAt
+  `
+  const {
+    billingTimezone,
+    billingAnchorAt,
+    billingRevision,
+    currentPeriodStartAt,
+    currentPeriodEndAt,
+    earlyRenewalUsed,
+  } = subscription
+  const incomplete = () =>
+    new ApiError(
+      409,
+      'RENEWAL_BILLING_INCOMPLETE',
+      '订阅计费资料不完整，请联系商家',
+    )
+  if (
+    !billingAnchorAt ||
+    !billingRevision ||
+    billingRevision < 1 ||
+    !currentPeriodStartAt ||
+    !currentPeriodEndAt ||
+    currentPeriodEndAt <= currentPeriodStartAt ||
+    currentPeriodEndAt > subscription.expiresAt ||
+    earlyRenewalUsed === null ||
+    (earlyRenewalUsed
+      ? subscription.earlyRenewedPeriodStartAt?.getTime() !==
+          currentPeriodStartAt.getTime() || !subscription.earlyRenewalOrderId
+      : subscription.earlyRenewedPeriodStartAt !== null ||
+        subscription.earlyRenewalOrderId !== null)
+  )
+    throw incomplete()
+  try {
+    canonicalBillingTimezone(billingTimezone ?? '')
+  } catch {
+    throw incomplete()
+  }
+  if (
+    subscription.status !== 'ACTIVE' ||
+    createdAt < currentPeriodStartAt ||
+    createdAt >= subscription.expiresAt ||
+    subscription.expiresAt.getTime() - createdAt.getTime() > 7 * 86400000
+  )
+    throw new ApiError(409, 'RENEWAL_WINDOW_CLOSED', '当前不在续费窗口')
+  if (
+    earlyRenewalUsed &&
+    createdAt < currentPeriodEndAt &&
+    subscription.earlyRenewedPeriodStartAt?.getTime() ===
+      currentPeriodStartAt.getTime()
+  )
+    throw new ApiError(409, 'RENEWAL_ALREADY_USED', '本账期已成功续费')
   if (expectedAmountFen !== amountFen)
     return {
       quote: {
@@ -223,9 +304,6 @@ async function resolveRenewal(
   })
   // Prisma can supply its own default timestamps. Set the persisted
   // deadline anchor explicitly from the database clock.
-  const [{ createdAt }] = await tx.$queryRaw<{ createdAt: Date }[]>`
-    SELECT UTC_TIMESTAMP(3) AS createdAt
-  `
   const order = await insertWithOrderNumber((orderNo) =>
     tx.order.create({
       data: {
@@ -237,6 +315,7 @@ async function resolveRenewal(
         kind: 'RENEWAL',
         hidden: false,
         createdByUserId: actorId,
+        renewalDeadlineAt: subscription.expiresAt,
         createdAt,
         updatedAt: createdAt,
         productNameSnapshot: subscription.productNameSnapshot,
@@ -285,7 +364,7 @@ async function resolveRenewal(
   return renewalResponse(order, targetId)
 }
 
-// Read-only preview. Confirmation alone may cancel an expired order or create a new one.
+// Preview only projects expiry. Confirmation and the worker persist the transition.
 export function renewalQuoteService(database: PrismaClient) {
   return (actorId: string, subscriptionId: string) => {
     const targetId = id.parse(subscriptionId)

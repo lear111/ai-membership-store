@@ -9,7 +9,12 @@ export type PaymentStatus =
   | 'REFUNDED'
   | 'NOT_REQUIRED'
 export type FulfillmentStatus =
-  'NOT_STARTED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+  | 'NOT_STARTED'
+  | 'PROCESSING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'EXPIRED'
 export interface AdminOrder {
   id: string
   orderNo: string
@@ -204,6 +209,7 @@ export class OrderRequest<T extends OrderResult = AdminOrder> {
         'COMPLETED',
         'FAILED',
         'CANCELLED',
+        'EXPIRED',
       ].includes(order.fulfillmentStatus) ||
       (this.options.validateOrder && !this.options.validateOrder(order))
     )

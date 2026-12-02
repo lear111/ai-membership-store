@@ -10,7 +10,12 @@ import {
   renewalOrderCreationService,
   renewalQuoteService,
 } from '../../src/modules/orders/create-renewal.ts'
-import { orderSnapshotV1 } from '../../src/modules/orders/revisions.ts'
+import { orderReadService } from '../../src/modules/orders/service.ts'
+import { listAdminOrders } from '../../src/modules/orders/schemas.ts'
+import {
+  buildOrderSnapshot,
+  orderSnapshotV1,
+} from '../../src/modules/orders/revisions.ts'
 import { orderTimeoutService } from '../../src/modules/orders/timeout.ts'
 import { subscriptionService } from '../../src/modules/subscriptions/service.ts'
 import { renewalFixture } from './renewal-fixture.ts'
@@ -67,13 +72,13 @@ function interceptTransactions(
   })
 }
 
-test('fresh 16-migration database enforces creator combinations with FK and old guards retained', async () => {
+test('fresh 17-migration database enforces creator combinations with FK and old guards retained', async () => {
   const f = await newFixture()
   const other = await newFixture()
   const [history] = await db.$queryRaw<{ n: bigint }[]>`
     SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
   `
-  assert.equal(Number(history.n), 16)
+  assert.equal(Number(history.n), 17)
   const [engine] = await db.$queryRaw<
     { version: string }[]
   >`SELECT VERSION() AS version`
@@ -95,7 +100,7 @@ test('fresh 16-migration database enforces creator combinations with FK and old 
   ] as const)
     await assert.rejects(
       db.order.create({ data: f.orderData(extra) }),
-      /Order_creator_check/,
+      /Order_creator_check|Order_renewal_deadline_check/,
     )
   await assert.rejects(
     db.order.create({ data: f.orderData({ subscriptionId: randomUUID() }) }),
@@ -109,6 +114,25 @@ test('fresh 16-migration database enforces creator combinations with FK and old 
   )
   assert.deepEqual(await orders(f), [])
   const row = await db.order.create({ data: f.orderData() })
+  await assert.rejects(
+    db.order.create({ data: f.orderData({ renewalDeadlineAt: null }) }),
+    /RENEWAL_DEADLINE_REQUIRED/,
+  )
+  const snapshot = buildOrderSnapshot(row)
+  delete snapshot.order.renewalDeadlineAt
+  await assert.rejects(
+    db.orderRevision.create({
+      data: {
+        orderId: row.id,
+        version: 1,
+        snapshotSchemaVersion: 1,
+        snapshotJson: snapshot,
+        actorType: 'USER',
+        actorUserId: f.buyer.id,
+      },
+    }),
+    /REVISION_RENEWAL_DEADLINE_MISMATCH/,
+  )
   assert.equal(row.subscriptionId, f.subscription.id)
   await assert.rejects(
     db.order.delete({ where: { id: row.id } }),
@@ -162,8 +186,8 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
   const [order] = await orders(f)
   assert(order.createdAt >= lower && order.createdAt <= upper)
   assert.equal(
-    Date.parse(response.order.expiresAt!) - order.createdAt.getTime(),
-    day,
+    Date.parse(response.order.expiresAt!),
+    f.subscription.expiresAt.getTime(),
   )
   assert.equal(order.id, response.order.id)
   assert.match(order.orderNo, /^[1-9][0-9]{8}$/)
@@ -256,6 +280,12 @@ test('quotes are scoped to the owned subscription and preserve a confirmed order
       userId,
       productId: f.product.id,
       sourceType: 'ADMIN',
+      billingRevision: 1,
+      billingAnchorAt: f.subscription.expiresAt,
+      billingTimezone: 'UTC',
+      earlyRenewalUsed: false,
+      currentPeriodStartAt: f.subscription.currentPeriodStartAt,
+      currentPeriodEndAt: f.subscription.currentPeriodEndAt,
       productNameSnapshot: 'Sibling subscription',
       productTypeSnapshot: 'SUBSCRIPTION',
       termSnapshot: 'One year',
@@ -339,19 +369,9 @@ test('quotes are scoped to the owned subscription and preserve a confirmed order
   )
 })
 
-test('preview of an expired order leaves its history intact and legacy periods are never guessed', async () => {
+test('legacy periods are never guessed during preview or confirmation', async () => {
   const f = await newFixture()
-  const old = await db.order.create({
-    data: f.orderData({
-      createdAt: new Date((await dbTime()).getTime() - 2 * day),
-    }),
-  })
   const preview = renewalQuoteService(db)
-  assert.equal(
-    (await preview(f.buyer.id, f.subscription.id)).quote?.amountFen,
-    f.subscription.renewalPriceFen,
-  )
-  assert.deepEqual(await orders(f), [old])
   await db.subscription.update({
     where: { id: f.subscription.id },
     data: { servicePeriodUnitSnapshot: null, servicePeriodCountSnapshot: null },
@@ -361,7 +381,7 @@ test('preview of an expired order leaves its history intact and legacy periods a
     hasCode('RENEWAL_PERIOD_UNAVAILABLE'),
   )
   await assert.rejects(confirm(f), hasCode('RENEWAL_PERIOD_UNAVAILABLE'))
-  assert.deepEqual(await orders(f), [old])
+  assert.deepEqual(await orders(f), [])
 })
 
 test('a confirmed zero quote creates and reuses a payment-free processing order', async () => {
@@ -377,7 +397,7 @@ test('a confirmed zero quote creates and reuses a payment-free processing order'
   assert.deepEqual(await orders(f), [])
   const result = await confirmPrice(userId, id, randomUUID(), 0)
   assert(result.order)
-  assert.equal(result.order.expiresAt, null)
+  assert.equal(result.order.expiresAt, sub.expiresAt.toISOString())
   assert.deepEqual(await confirmPrice(userId, id, randomUUID(), 1750), result)
   const [order] = await orders(f)
   assert.equal(order.paymentStatus, 'NOT_REQUIRED')
@@ -471,95 +491,45 @@ function atTime(time: Date) {
   )
 }
 
-test('at the exact UTC deadline confirmation cancels the old pending order and creates one replacement', async () => {
-  const f = await renewalFixture(db, new Date('2025-01-01T00:00:00Z'))
-  await subscriptionService(db).autoTerminate()
-  const expiredSubscription = await db.subscription.findUniqueOrThrow({
-    where: { id: f.subscription.id },
-  })
-  assert.equal(expiredSubscription.status, 'TERMINATED')
-  assert.deepEqual(await orders(f), [])
-  const fixed = new Date('2031-07-01T12:00:00.000Z')
-  const originalKey = randomUUID()
-  const first = await atTime(fixed)(
-    f.buyer.id,
-    f.subscription.id,
-    originalKey,
-    f.terms.amountFen,
-  )
-  const deadline = new Date(fixed.getTime() + day)
-  assert.equal(first.order.createdAt, fixed.toISOString())
-  assert.equal(first.order.expiresAt, deadline.toISOString())
-  const justBefore = new Date(deadline.getTime() - 1)
-  assert.deepEqual(
-    await atTime(justBefore)(
-      f.buyer.id,
-      f.subscription.id,
-      randomUUID(),
-      f.terms.amountFen,
-    ),
-    first,
-  )
-  const pending = await db.order.update({
-    where: { id: first.order.id },
-    data: { paymentStatus: 'PENDING_VERIFICATION', version: { increment: 1 } },
-  })
-  const receipt = await db.paymentTransaction.create({
-    data: {
-      orderId: pending.id,
-      kind: 'PAYMENT',
-      channel: 'CASH',
-      amountFen: pending.amountFen,
-      status: 'PENDING',
-      occurredAt: fixed,
-      createdByAdminId: f.buyer.id,
-    },
-  })
-  const replacement = await atTime(deadline)(
-    f.buyer.id,
-    f.subscription.id,
-    randomUUID(),
-    f.terms.amountFen,
-  )
-  assert.notEqual(replacement.order.id, pending.id)
-  assert.equal(replacement.order.createdAt, deadline.toISOString())
-  assert.equal(
-    Date.parse(replacement.order.expiresAt!),
-    deadline.getTime() + day,
-  )
-  const old = await db.order.findUniqueOrThrow({ where: { id: pending.id } })
-  assert.equal(old.version, pending.version + 1)
-  assert.equal(old.paymentStatus, 'UNPAID')
-  assert.equal(old.fulfillmentStatus, 'CANCELLED')
-  assert.equal(old.cancellationReason, 'PAYMENT_TIMEOUT')
-  assert.deepEqual(old.cancelledAt, deadline)
-  assert.equal(old.subscriptionId, pending.subscriptionId)
-  assert.equal(old.kind, pending.kind)
-  assert.deepEqual(old.createdAt, pending.createdAt)
-  assert.equal(
-    (
-      await db.paymentTransaction.findUniqueOrThrow({
-        where: { id: receipt.id },
-      })
-    ).status,
-    'FAILED',
-  )
-  const revision = await db.orderRevision.findUniqueOrThrow({
-    where: { orderId_version: { orderId: old.id, version: old.version } },
-  })
-  assert.equal(revision.actorType, 'SYSTEM')
-  assert.equal(revision.reason, 'PAYMENT_TIMEOUT')
-  assert.equal(
-    await db.orderEvent.count({
-      where: { orderId: old.id, eventType: 'CANCELLED', actorType: 'SYSTEM' },
-    }),
-    1,
-  )
-  assert.deepEqual(await confirm(f, originalKey), first)
-  assert.deepEqual(
-    await db.subscription.findUnique({ where: { id: f.subscription.id } }),
-    expiredSubscription,
-  )
+test('seven-day window freezes the subscription deadline and expires once at exact equality', async () => {
+  const deadline = new Date('2031-07-10T20:00:00Z')
+  for (const lead of [7 * day, 2 * 3600000]) {
+    const f = await renewalFixture(db, deadline)
+    const confirmAt = (time: number, key = randomUUID()) =>
+      atTime(new Date(time))(
+        f.buyer.id,
+        f.subscription.id,
+        key,
+        f.terms.amountFen,
+      )
+    await assert.rejects(
+      confirmAt(+deadline - 7 * day - 1),
+      hasCode('RENEWAL_WINDOW_CLOSED'),
+    )
+    const key = randomUUID()
+    const first = await confirmAt(+deadline - lead, key)
+    assert.equal(first.order.expiresAt, deadline.toISOString())
+    assert.deepEqual(await confirmAt(+deadline - 1), first)
+    const expired = await confirmAt(+deadline)
+    assert.equal(expired.order.fulfillmentStatus, 'EXPIRED')
+    assert.equal(expired.order.paymentStatus, 'UNPAID')
+    assert.deepEqual(await confirmAt(+deadline), expired)
+    assert.deepEqual(await confirmAt(+deadline, key), first)
+    assert.equal(
+      await db.orderRevision.count({ where: { orderId: first.order.id } }),
+      2,
+    )
+    await assert.rejects(
+      db.order.update({
+        where: { id: first.order.id },
+        data: {
+          renewalDeadlineAt: new Date(+deadline + 1),
+          version: { increment: 1 },
+        },
+      }),
+      /RENEWAL_DEADLINE_IMMUTABLE/,
+    )
+  }
 })
 
 test('unlisted products can renew, while archive prevents creation and replacement', async () => {
@@ -630,7 +600,7 @@ test('paid renewal becomes reusable exactly at its database UTC confirmation tim
   const f = await newFixture()
   const { paid, receipt } = await paidRenewal(
     f,
-    new Date('2031-07-01T12:00:00.000Z'),
+    new Date((await dbTime()).getTime() - 10000),
     (await paymentAdmin()).id,
   )
   await db.paymentTransaction.create({ data: receipt })
@@ -737,6 +707,7 @@ test('worker and confirmation race, only SYSTEM may cancel renewals, and expiry 
   const old = await db.order.create({
     data: f.orderData({
       createdAt: new Date(now.getTime() - day),
+      renewalDeadlineAt: now,
       paymentStatus: 'PENDING_VERIFICATION',
     }),
   })
@@ -756,19 +727,19 @@ test('worker and confirmation race, only SYSTEM may cancel renewals, and expiry 
   assert.equal(one.failed + two.failed, 0)
   assert.equal((await sweep()).failed, 0)
   const records = await orders(f)
-  assert.equal(records.length, 2)
+  assert.equal(records.length, 1)
   assert.equal(records.find((row) => row.id === old.id)?.version, 2)
   assert.equal(
     records.find((row) => row.id === old.id)?.fulfillmentStatus,
-    'CANCELLED',
+    'EXPIRED',
   )
   assert.equal(
     records.find((row) => row.id === response.order.id)?.fulfillmentStatus,
-    'NOT_STARTED',
+    'EXPIRED',
   )
   assert.equal(
     await db.orderEvent.count({
-      where: { orderId: old.id, eventType: 'CANCELLED' },
+      where: { orderId: old.id, eventType: 'FULFILLMENT_CHANGED' },
     }),
     1,
   )
@@ -781,15 +752,16 @@ test('worker and confirmation race, only SYSTEM may cancel renewals, and expiry 
   const unpaid = await db.order.create({
     data: workerOnly.orderData({
       createdAt: new Date(now.getTime() - day),
+      renewalDeadlineAt: now,
     }),
   })
   assert.equal((await sweep()).failed, 0)
   assert.equal(
     (await db.order.findUniqueOrThrow({ where: { id: unpaid.id } }))
-      .cancellationReason,
-    'PAYMENT_TIMEOUT',
+      .fulfillmentStatus,
+    'EXPIRED',
   )
-  assert.notEqual((await confirm(workerOnly)).order.id, unpaid.id)
+  assert.equal((await confirm(workerOnly)).order.id, unpaid.id)
 })
 
 test('failing final idempotency write rolls back expiry, replacement, history and preserves entitlement', async () => {
@@ -797,6 +769,7 @@ test('failing final idempotency write rolls back expiry, replacement, history an
   const before = await db.order.create({
     data: f.orderData({
       createdAt: new Date((await dbTime()).getTime() - day),
+      renewalDeadlineAt: await dbTime(),
     }),
   })
   const key = randomUUID()
@@ -841,5 +814,201 @@ test('failing final idempotency write rolls back expiry, replacement, history an
     await db.subscription.findUnique({ where: { id: f.subscription.id } }),
     f.subscription,
   )
-  assert.notEqual((await confirm(f, key)).order.id, before.id)
+  assert.equal((await confirm(f, key)).order.id, before.id)
+})
+
+test('manual edit and direct renewal block open obligations, then reset the calendar anchor after closure', async () => {
+  const api = subscriptionService(db),
+    admin = await paymentAdmin()
+  const f = await newFixture()
+  const saved = await confirm(f)
+  const expiresAt = new Date(+f.subscription.expiresAt + day)
+  const change = {
+    version: f.subscription.version,
+    reason: 'Verified calendar correction',
+  }
+  const edit = () =>
+    api.edit(
+      f.subscription.id,
+      { ...change, expiresAt },
+      admin.id,
+      randomUUID(),
+    )
+  const renew = () =>
+    api.renew(
+      f.subscription.id,
+      { ...change, newExpiresAt: expiresAt },
+      admin.id,
+      randomUUID(),
+    )
+  for (const state of [
+    { paymentStatus: 'UNPAID', fulfillmentStatus: 'NOT_STARTED' },
+    { paymentStatus: 'PENDING_VERIFICATION', fulfillmentStatus: 'NOT_STARTED' },
+    { paymentStatus: 'PAID', fulfillmentStatus: 'EXPIRED' },
+    { paymentStatus: 'REFUND_PENDING', fulfillmentStatus: 'CANCELLED' },
+  ] as const) {
+    await db.order.update({
+      where: { id: saved.order.id },
+      data: { ...state, version: { increment: 1 } },
+    })
+    await assert.rejects(edit(), hasCode('RENEWAL_UNRESOLVED'))
+    await assert.rejects(renew(), hasCode('RENEWAL_UNRESOLVED'))
+  }
+  await db.order.update({
+    where: { id: saved.order.id },
+    data: { paymentStatus: 'REFUNDED', version: { increment: 1 } },
+  })
+  const { subscription } = await edit()
+  assert.deepEqual(subscription.billingAnchorAt, expiresAt.toISOString())
+  assert.equal(subscription.billingRevision, 2)
+  assert.equal(subscription.earlyRenewalUsed, false)
+  const [historical] = await orders(f)
+  assert.deepEqual(historical.renewalDeadlineAt, f.subscription.expiresAt)
+})
+
+test('missing billing data and an already consumed current period block self-service', async () => {
+  const f = await newFixture(),
+    quote = () => renewalQuoteService(db)(f.buyer.id, f.subscription.id)
+  for (const data of [
+    { billingTimezone: null },
+    { billingTimezone: 'Wrong/Zone' },
+    { billingAnchorAt: null },
+  ]) {
+    await db.subscription.update({
+      where: { id: f.subscription.id },
+      data: {
+        billingTimezone: 'UTC',
+        billingAnchorAt: f.subscription.billingAnchorAt,
+        ...data,
+      },
+    })
+    await assert.rejects(quote(), hasCode('RENEWAL_BILLING_INCOMPLETE'))
+    await assert.rejects(confirm(f), hasCode('RENEWAL_BILLING_INCOMPLETE'))
+  }
+  const completed = await db.order.create({
+    data: f.orderData({ fulfillmentStatus: 'COMPLETED' }),
+  })
+  const end = new Date(+f.subscription.expiresAt - 3 * day)
+  await db.subscription.update({
+    where: { id: f.subscription.id },
+    data: {
+      billingAnchorAt: f.subscription.billingAnchorAt,
+      earlyRenewalUsed: true,
+      earlyRenewedPeriodStartAt: f.subscription.currentPeriodStartAt,
+      earlyRenewalOrderId: completed.id,
+      currentPeriodEndAt: end,
+    },
+  })
+  await assert.rejects(quote(), hasCode('RENEWAL_ALREADY_USED'))
+  const next = await atTime(end)(
+    f.buyer.id,
+    f.subscription.id,
+    randomUUID(),
+    f.terms.amountFen,
+  )
+  assert.notEqual(next.order.id, completed.id)
+})
+
+test('expired reads and scans preserve pending, confirmed and zero-payment facts; closed orders skip expiry', async () => {
+  const now = await dbTime(),
+    past = new Date(+now - day),
+    admin = await paymentAdmin()
+  const read = orderReadService(db)
+  for (const paymentStatus of [
+    'PENDING_VERIFICATION',
+    'PAID',
+    'NOT_REQUIRED',
+  ] as const) {
+    const f = await newFixture()
+    const paid = paymentStatus === 'PAID',
+      zero = paymentStatus === 'NOT_REQUIRED'
+    const row = await db.order.create({
+      data: f.orderData({
+        amountFen: zero ? 0 : f.terms.amountFen,
+        paymentStatus,
+        fulfillmentStatus:
+          paymentStatus === 'PENDING_VERIFICATION'
+            ? 'NOT_STARTED'
+            : 'PROCESSING',
+        paidAt: paid ? past : null,
+        paymentConfirmedAt: paid ? past : null,
+        renewalDeadlineAt: now,
+        createdAt: past,
+      }),
+    })
+    if (!zero)
+      await db.paymentTransaction.create({
+        data: {
+          orderId: row.id,
+          kind: 'PAYMENT',
+          channel: 'CASH',
+          amountFen: row.amountFen,
+          status: paid ? 'CONFIRMED' : 'PENDING',
+          occurredAt: past,
+          confirmedAt: paid ? past : null,
+          createdByAdminId: admin.id,
+          confirmedByAdminId: paid ? admin.id : null,
+        },
+      })
+    const facts = () =>
+      db.paymentTransaction.findMany({ where: { orderId: row.id } })
+    const before = await facts()
+    assert.equal(
+      (await read.detailCustomer(f.buyer.id, row.id)).fulfillmentStatus,
+      'EXPIRED',
+    )
+    const filtered = await read.listAdmin(
+      listAdminOrders.parse({
+        orderNo: row.orderNo,
+        fulfillmentStatus: 'EXPIRED',
+      }),
+    )
+    assert.equal(filtered.items[0]?.id, row.id)
+    await Promise.all([sweep(), sweep()])
+    const [after] = await orders(f)
+    assert.deepEqual(after, {
+      ...row,
+      version: 2,
+      fulfillmentStatus: 'EXPIRED',
+      updatedAt: after.updatedAt,
+    })
+    assert.deepEqual(await facts(), before)
+    assert.equal(
+      await db.orderRevision.count({ where: { orderId: row.id } }),
+      1,
+    )
+    assert.equal(await db.orderEvent.count({ where: { orderId: row.id } }), 1)
+  }
+  for (const fulfillmentStatus of ['COMPLETED', 'CANCELLED'] as const) {
+    const f = await newFixture()
+    const row = await db.order.create({
+      data: f.orderData({ fulfillmentStatus, renewalDeadlineAt: now }),
+    })
+    await sweep()
+    assert.deepEqual(await orders(f), [row])
+  }
+})
+
+test('racing a date edit with confirmation freezes one consistent deadline', async () => {
+  const f = await newFixture(),
+    admin = await paymentAdmin()
+  const newEnd = new Date(+f.subscription.expiresAt + day)
+  const [created, edited] = await Promise.allSettled([
+    confirm(f),
+    subscriptionService(db).edit(
+      f.subscription.id,
+      { version: 1, reason: 'New supplier date', expiresAt: newEnd },
+      admin.id,
+      randomUUID(),
+    ),
+  ])
+  assert.equal(created.status, 'fulfilled')
+  const sub = await db.subscription.findUniqueOrThrow({
+    where: { id: f.subscription.id },
+  })
+  const [row] = await orders(f)
+  assert.deepEqual(row.renewalDeadlineAt, sub.expiresAt)
+  if (edited.status === 'rejected')
+    assert(hasCode('RENEWAL_UNRESOLVED')(edited.reason))
+  else assert.deepEqual(sub.expiresAt, newEnd)
 })

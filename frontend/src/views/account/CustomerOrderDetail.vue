@@ -62,7 +62,9 @@ const snapshot = computed(() =>
 const remaining = computed(() =>
   order.value ? paymentTimeLeft(order.value, receivedAt.value, clock.value) : 0,
 )
-const payable = computed(() => remaining.value > 0)
+const payable = computed(
+  () => order.value?.kind !== 'RENEWAL' && remaining.value > 0,
+)
 const hasMerchantRemark = computed(() =>
   Boolean(props.guidance?.paymentInstructions.trim()),
 )
@@ -347,7 +349,9 @@ onMounted(load)
               </ol>
               <dl class="customer-facts order-deadline">
                 <div>
-                  <dt>原始付款截止</dt>
+                  <dt>
+                    {{ order.kind === 'RENEWAL' ? '续费截止' : '原始付款截止' }}
+                  </dt>
                   <dd>
                     <time :datetime="order.expiresAt">{{
                       date(order.expiresAt)

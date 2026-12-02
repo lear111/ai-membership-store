@@ -38,15 +38,35 @@ function orderNumberSearch(search: string): Prisma.OrderWhereInput[] {
 
 function orderWhere(
   input: CustomerFilters,
+  now: Date,
   userId?: string,
 ): Prisma.OrderWhereInput {
+  const filters: Prisma.OrderWhereInput[] = [
+    { OR: orderNumberSearch(input.orderNo) },
+  ]
+  if (input.fulfillmentStatus === 'EXPIRED') {
+    filters.push({
+      OR: [
+        { fulfillmentStatus: 'EXPIRED' },
+        {
+          renewalDeadlineAt: { lte: now },
+          fulfillmentStatus: { notIn: ['CANCELLED', 'COMPLETED', 'EXPIRED'] },
+        },
+      ],
+    })
+  } else if (input.fulfillmentStatus) {
+    filters.push({ fulfillmentStatus: input.fulfillmentStatus })
+    if (!['COMPLETED', 'CANCELLED'].includes(input.fulfillmentStatus))
+      filters.push({
+        OR: [{ renewalDeadlineAt: null }, { renewalDeadlineAt: { gt: now } }],
+      })
+  }
   return {
     hidden: false,
     userId,
     kind: input.kind,
     paymentStatus: input.paymentStatus,
-    fulfillmentStatus: input.fulfillmentStatus,
-    AND: [{ OR: orderNumberSearch(input.orderNo) }],
+    AND: filters,
     productNameSnapshot: { contains: input.productName },
     OR: [
       ...orderNumberSearch(input.search),
@@ -60,10 +80,15 @@ function orderWhere(
 }
 
 export function orderReadService(database: PrismaClient) {
+  const databaseNow = async () =>
+    (
+      await database.$queryRaw<{ now: Date }[]>`SELECT UTC_TIMESTAMP(3) AS now`
+    )[0].now
   return {
     async listAdmin(input: AdminFilters) {
+      const now = await databaseNow()
       const where: Prisma.OrderWhereInput = {
-        ...orderWhere(input),
+        ...orderWhere(input, now),
         productTypeSnapshot: input.productType,
         ...(input.customer
           ? { user: { is: customerSearch(input.customer) } }
@@ -79,7 +104,6 @@ export function orderReadService(database: PrismaClient) {
         }),
         database.order.count({ where }),
       ])
-      const now = new Date()
       return {
         items: rows.map((row) => adminOrderDto(row, now)),
         total,
@@ -98,7 +122,7 @@ export function orderReadService(database: PrismaClient) {
       })
       if (!order) throw missing()
       return {
-        ...adminOrderDto(order),
+        ...adminOrderDto(order, await databaseNow()),
         linkedSubscription:
           order.kind === 'INITIAL' && order.fulfillmentStatus === 'COMPLETED'
             ? order.sourcedSubscription
@@ -108,7 +132,8 @@ export function orderReadService(database: PrismaClient) {
       }
     },
     async listCustomer(userId: string, input: CustomerFilters) {
-      const where = orderWhere(input, userId)
+      const now = await databaseNow()
+      const where = orderWhere(input, now, userId)
       const [rows, total] = await database.$transaction([
         database.order.findMany({
           where,
@@ -119,7 +144,6 @@ export function orderReadService(database: PrismaClient) {
         }),
         database.order.count({ where }),
       ])
-      const now = new Date()
       return {
         items: rows.map((row) => customerOrderDto(row, now)),
         total,
@@ -133,7 +157,7 @@ export function orderReadService(database: PrismaClient) {
         select: customerOrderSelect,
       })
       if (!order) throw missing()
-      return customerOrderDto(order)
+      return customerOrderDto(order, await databaseNow())
     },
   }
 }

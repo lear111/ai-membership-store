@@ -39,11 +39,11 @@ class OperationalTests(unittest.TestCase):
     def test_release_history_accepts_previous_archive_and_rejects_mixed_chain(self):
         directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
         current = release_migrations(directory)
-        self.assertEqual(len(current), 15)
+        self.assertEqual(len(current), 17)
         t25 = "20261124000000_customer_invitation_registration"
         with tempfile.TemporaryDirectory() as root:
             prior = Path(root)
-            for name in current.keys() - {t25}:
+            for name in sorted(current)[:14]:
                 target = prior / name / "migration.sql"
                 target.parent.mkdir()
                 target.write_bytes((directory / name / "migration.sql").read_bytes())

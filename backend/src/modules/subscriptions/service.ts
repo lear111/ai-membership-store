@@ -93,11 +93,25 @@ async function record(
   })
 }
 async function current(tx: Tx, id: string, version: number) {
+  await tx.$queryRaw`SELECT id FROM Subscription WHERE id=${id} FOR UPDATE`
   const subscription = await tx.subscription.findUnique({ where: { id } })
   if (!subscription) throw missing()
   if (subscription.version !== version || subscription.status !== 'ACTIVE')
     throw conflict()
   return subscription
+}
+
+async function manualExpiry(tx: Tx, before: Subscription, end: Date) {
+  if (end.getTime() === before.expiresAt.getTime()) return Prisma.empty
+  const pending = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM \`Order\`
+    WHERE subscriptionId=${before.id} AND source='USER' AND kind='RENEWAL'
+    AND (paymentStatus='REFUND_PENDING' OR fulfillmentStatus NOT IN ('COMPLETED','CANCELLED')) LIMIT 1 FOR UPDATE`
+  if (pending.length)
+    throw new ApiError(409, 'RENEWAL_UNRESOLVED', '请先处理关联续费订单及款项')
+  return Prisma.sql`billingAnchorAt=${end}, billingRevision=COALESCE(billingRevision,0)+1,
+    currentPeriodStartAt=CASE WHEN currentPeriodStartAt >= ${end} THEN startedAt ELSE currentPeriodStartAt END,
+    currentPeriodEndAt=CASE WHEN currentPeriodStartAt IS NULL THEN NULL ELSE ${end} END,
+    earlyRenewalUsed=false, earlyRenewedPeriodStartAt=NULL,earlyRenewalOrderId=NULL,`
 }
 
 export function subscriptionService(db: PrismaClient) {
@@ -273,7 +287,7 @@ export function subscriptionService(db: PrismaClient) {
                   input.formData,
                 )
           const changed = await tx.$executeRaw`UPDATE Subscription SET
-          startedAt = ${startedAt}, expiresAt = ${expiresAt},
+          startedAt = ${startedAt}, expiresAt = ${expiresAt}, ${await manualExpiry(tx, before, expiresAt)}
           renewalPriceFen = ${input.renewalPriceFen ?? before.renewalPriceFen},
           formData = ${JSON.stringify(values ?? before.formData)},
           note = ${input.note === undefined ? before.note : input.note},
@@ -341,7 +355,7 @@ export function subscriptionService(db: PrismaClient) {
               '新到期时间必须晚于开始时间和当前时间',
             )
           const changed =
-            await tx.$executeRaw`UPDATE Subscription SET expiresAt = ${input.newExpiresAt},
+            await tx.$executeRaw`UPDATE Subscription SET expiresAt = ${input.newExpiresAt}, ${await manualExpiry(tx, before, input.newExpiresAt)}
           renewalPriceFen = ${input.renewalPriceFen ?? before.renewalPriceFen},
           version = version + 1, updatedAt = UTC_TIMESTAMP(3)
           WHERE id = ${id} AND version = ${input.version} AND status = 'ACTIVE'
