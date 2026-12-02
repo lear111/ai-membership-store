@@ -118,7 +118,7 @@ test('review constraints and immutable renewal purchase evidence', async (t) => 
     })
 
   await t.test(
-    'USER and ADMIN permit visible INITIAL/ONE_TIME only',
+    'ordinary USER/ADMIN creators and hidden SYSTEM_RENEWAL combinations stay constrained',
     async () => {
       for (const source of ['USER', 'ADMIN'] as const) {
         const creator =

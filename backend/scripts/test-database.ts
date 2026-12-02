@@ -50,6 +50,7 @@ const customerSubscriptionsOnly = process.argv.includes(
 )
 const registrationOnly = process.argv.includes('--registration-only')
 const invitationsOnly = process.argv.includes('--invitations-only')
+const renewalOnly = process.argv.includes('--renewal-orders-only')
 const catalogOnly = process.argv.includes('--catalog-only')
 const coversOnly = process.argv.includes('--covers-only')
 const purchaseOnly = process.argv.includes('--customer-purchase-only')
@@ -73,6 +74,9 @@ const creationOnly =
   purchaseOnly
 const invitationMigration = '20261124000000_customer_invitation_registration'
 const invitationUpgradeSnapshot = join(directory, 'invitation-upgrade.json')
+const renewalMigration = '20261201000000_customer_renewal_order_creator'
+const renewalUpgradeSnapshot = join(directory, 'renewal-upgrade.json')
+const renewalUpgrade = renewalOnly && !requestedFreshInstall && !browserMode
 const previousMigrations = join(directory, 'previous-migrations')
 const previousConfig = join(directory, 'previous-prisma.config.mjs')
 const creationUpgradeSnapshot = join(directory, 'creation-upgrade.json')
@@ -81,6 +85,7 @@ const revisionUpgradeSnapshot = join(directory, 'revision-upgrade.json')
 // Full regression first verifies history in a separate disposable project, then
 // runs its existing empty-database suites against this independently fresh one.
 const freshInstall =
+  renewalOnly ||
   creationOnly ||
   revisionsOnly ||
   productsOnly ||
@@ -231,6 +236,7 @@ try {
     !productsOnly &&
     !revisionsOnly &&
     !creationOnly &&
+    !renewalOnly &&
     !requestedFreshInstall
   )
     console.info(
@@ -249,6 +255,7 @@ try {
     !productsOnly &&
     !revisionsOnly &&
     !creationOnly &&
+    !renewalOnly &&
     !requestedFreshInstall
   )
     console.info(
@@ -568,11 +575,14 @@ try {
     )
   }
 
-  if (invitationsOnly && !browserMode && !requestedFreshInstall) {
+  const invitationUpgrade =
+    invitationsOnly && !browserMode && !requestedFreshInstall
+  if (invitationUpgrade || renewalUpgrade) {
     mkdirSync(previousMigrations)
     const migrationDirectory = join(cwd, 'prisma/migrations')
+    const next = renewalUpgrade ? renewalMigration : invitationMigration
     const history = readdirSync(migrationDirectory).filter(
-      (name) => /^2026/.test(name) && name < invitationMigration,
+      (name) => /^2026/.test(name) && name < next,
     )
     for (const name of history) {
       mkdirSync(join(previousMigrations, name))
@@ -600,18 +610,32 @@ try {
         migrationEnv,
       ),
     )
-    run(process.execPath, ['test/integration/product-fixture.ts'], env)
-    console.info(
-      run(
-        process.execPath,
-        [
-          'test/integration/invitation-upgrade.ts',
-          'before',
-          invitationUpgradeSnapshot,
-        ],
-        env,
-      ),
-    )
+    if (renewalUpgrade) {
+      console.info(
+        run(
+          process.execPath,
+          [
+            'test/integration/renewal-upgrade.ts',
+            'before',
+            renewalUpgradeSnapshot,
+          ],
+          env,
+        ),
+      )
+    } else {
+      run(process.execPath, ['test/integration/product-fixture.ts'], env)
+      console.info(
+        run(
+          process.execPath,
+          [
+            'test/integration/invitation-upgrade.ts',
+            'before',
+            invitationUpgradeSnapshot,
+          ],
+          env,
+        ),
+      )
+    }
   }
   if (
     creationOnly &&
@@ -659,7 +683,20 @@ try {
     ['scripts/prisma.ts', 'migrate', 'deploy'],
     migrationEnv,
   )
-  if (invitationsOnly && !browserMode && !requestedFreshInstall) {
+  if (renewalUpgrade) {
+    console.info(
+      run(
+        process.execPath,
+        [
+          'test/integration/renewal-upgrade.ts',
+          'after',
+          renewalUpgradeSnapshot,
+        ],
+        env,
+      ),
+    )
+  }
+  if (invitationUpgrade) {
     console.info(
       run(
         process.execPath,
@@ -761,7 +798,15 @@ try {
     // Fresh runner-owned database, fictional login/settings fixtures; never Seed.
     run(process.execPath, ['test/integration/product-fixture.ts'], env)
   }
-  if ((registrationOnly || invitationsOnly) && !browserMode) {
+  if (renewalOnly && !browserMode) {
+    console.info(
+      run(
+        process.execPath,
+        ['--test', 'test/integration/renewal-orders.test.ts'],
+        env,
+      ),
+    )
+  } else if ((registrationOnly || invitationsOnly) && !browserMode) {
     for (const suite of [
       'auth.test.ts',
       'admin-storefront.test.ts',
@@ -868,7 +913,7 @@ try {
       try {
         const versions = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL');
         const tables = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()');
-        assert.equal(Number(versions[0].n), 15);
+        assert.equal(Number(versions[0].n), 16);
         assert.equal(Number(tables[0].n), 14);
         if (await db.user.count() === 0) {
           await db.user.create({ data: { loginEmail: 'model-fixture@example.com', role: 'ADMIN', status: 'DISABLED' } });
@@ -1131,6 +1176,7 @@ try {
   }
   if (existsSync(invitationUpgradeSnapshot))
     unlinkSync(invitationUpgradeSnapshot)
+  if (existsSync(renewalUpgradeSnapshot)) unlinkSync(renewalUpgradeSnapshot)
   if (existsSync(previousConfig)) unlinkSync(previousConfig)
   if (existsSync(previousMigrations)) {
     for (const name of readdirSync(previousMigrations, {

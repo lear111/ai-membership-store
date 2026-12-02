@@ -24,16 +24,33 @@ type Actor = (
 const ineligible = () =>
   new ApiError(409, 'ORDER_NOT_CANCELLABLE', '订单当前不可取消')
 
+// The manual routes keep their original scope. Only SYSTEM can time out
+// a visible, subscription-linked customer renewal.
+const ordinaryOrder = Prisma.sql`source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')`
+const customerRenewal = Prisma.sql`source = 'USER' AND kind = 'RENEWAL' AND subscriptionId IS NOT NULL`
+export const timeoutOrderWhere = Prisma.sql`hidden = FALSE
+  AND ((${ordinaryOrder}) OR (${customerRenewal}))
+  AND paymentStatus IN ('UNPAID','PENDING_VERIFICATION') AND fulfillmentStatus = 'NOT_STARTED'
+  AND cancelledAt IS NULL AND paidAt IS NULL AND paymentConfirmedAt IS NULL AND fulfilledAt IS NULL
+  AND createdAt <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)`
+
 // Call only while holding this Order's exclusive row lock in the same transaction.
 export async function cancelLockedOrder(
   tx: Prisma.TransactionClient,
   order: CancellationOrder,
   actor: Actor,
 ) {
+  const ordinary =
+    (order.source === 'USER' || order.source === 'ADMIN') &&
+    (order.kind === 'INITIAL' || order.kind === 'ONE_TIME')
+  const systemRenewalTimeout =
+    actor.type === 'SYSTEM' &&
+    order.source === 'USER' &&
+    order.kind === 'RENEWAL' &&
+    order.subscriptionId !== null
   if (
     order.hidden ||
-    !['USER', 'ADMIN'].includes(order.source ?? '') ||
-    !['INITIAL', 'ONE_TIME'].includes(order.kind) ||
+    (!ordinary && !systemRenewalTimeout) ||
     order.cancelledAt ||
     order.fulfilledAt
   )
@@ -87,12 +104,13 @@ export async function cancelLockedOrder(
       paymentStatus = ${paid ? 'REFUND_PENDING' : zero ? 'NOT_REQUIRED' : 'UNPAID'},
       cancelledAt = UTC_TIMESTAMP(3), cancellationReason = ${actor.reason},
       version = version + 1, updatedAt = UTC_TIMESTAMP(3)
-    WHERE id = ${order.id} AND version = ${order.version} AND hidden = FALSE
-      AND source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')
+    WHERE id = ${order.id} AND version = ${order.version}
       AND paymentStatus = ${order.paymentStatus} AND fulfillmentStatus = ${order.fulfillmentStatus}
-      AND cancelledAt IS NULL AND fulfilledAt IS NULL
-      AND (${actor.type !== 'SYSTEM'} OR
-        (paidAt IS NULL AND paymentConfirmedAt IS NULL AND createdAt <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)))
+      AND ${
+        actor.type === 'SYSTEM'
+          ? timeoutOrderWhere
+          : Prisma.sql`hidden = FALSE AND (${ordinaryOrder}) AND cancelledAt IS NULL AND fulfilledAt IS NULL`
+      }
   `
   if (changed !== 1) throw ineligible()
   await tx.paymentTransaction.updateMany({

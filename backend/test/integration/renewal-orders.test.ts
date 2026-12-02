@@ -1,0 +1,678 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { after, test } from 'node:test'
+import { createDatabase } from '../../src/db/client.ts'
+import { ApiError } from '../../src/http/errors.ts'
+import { Prisma } from '../../src/generated/prisma/client.ts'
+import { orderCancellationService } from '../../src/modules/orders/cancel.ts'
+import { renewalOrderCreationService } from '../../src/modules/orders/create-renewal.ts'
+import { orderSnapshotV1 } from '../../src/modules/orders/revisions.ts'
+import { orderTimeoutService } from '../../src/modules/orders/timeout.ts'
+import { subscriptionService } from '../../src/modules/subscriptions/service.ts'
+import { renewalFixture } from './renewal-fixture.ts'
+import { activeCredentials, integrationEnvironment } from './support.ts'
+
+const db = createDatabase(integrationEnvironment().DATABASE_URL)
+const create = renewalOrderCreationService(db)
+const sweep = orderTimeoutService(db)
+const cancel = orderCancellationService(db)
+const day = 86_400_000
+after(() => db.$disconnect())
+
+const hasCode = (code: string) => (error: unknown) =>
+  error instanceof ApiError && error.code === code
+const customer = { scope: 'storefront', actorRole: 'CUSTOMER' } as const
+type Fixture = Awaited<ReturnType<typeof renewalFixture>>
+const orders = (f: Fixture) =>
+  db.order.findMany({
+    where: { subscriptionId: f.subscription.id },
+    orderBy: { id: 'asc' },
+  })
+const confirm = (f: Fixture, key = randomUUID()) =>
+  create(f.buyer.id, f.subscription.id, key, f.terms)
+const newFixture = () => renewalFixture(db)
+async function dbTime() {
+  const [row] = await db.$queryRaw<
+    { now: Date }[]
+  >`SELECT UTC_TIMESTAMP(3) AS now`
+  return row.now
+}
+function interceptTransactions(
+  invoke: <T>(
+    tx: Prisma.TransactionClient,
+    action: (tx: Prisma.TransactionClient) => Promise<T>,
+  ) => Promise<T>,
+) {
+  return new Proxy(db, {
+    get(target, property, receiver) {
+      if (property === '$transaction')
+        return <T>(
+          action: (tx: Prisma.TransactionClient) => Promise<T>,
+          options: { isolationLevel?: Prisma.TransactionIsolationLevel },
+        ) => target.$transaction((tx) => invoke(tx, action), options)
+      return Reflect.get(target, property, receiver)
+    },
+  })
+}
+
+test('fresh 16-migration database enforces creator combinations with FK and old guards retained', async () => {
+  const f = await newFixture()
+  const other = await newFixture()
+  const [history] = await db.$queryRaw<{ n: bigint }[]>`
+    SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
+  `
+  assert.equal(Number(history.n), 16)
+  const [engine] = await db.$queryRaw<
+    { version: string }[]
+  >`SELECT VERSION() AS version`
+  assert.match(engine.version, /^8\.4\./)
+  console.info('Isolated database engine: MySQL ' + engine.version)
+  for (const extra of [
+    { source: 'ADMIN', createdByUserId: null, createdByAdminId: f.buyer.id },
+    { hidden: true },
+    { subscriptionId: null },
+    {
+      productTypeSnapshot: 'ONE_TIME',
+      servicePeriodUnitSnapshot: null,
+      servicePeriodCountSnapshot: null,
+    },
+    { createdByUserId: null },
+    { createdByUserId: other.buyer.id },
+    { createdByAdminId: f.buyer.id },
+    { kind: 'INITIAL' },
+  ] as const)
+    await assert.rejects(
+      db.order.create({ data: f.orderData(extra) }),
+      /Order_creator_check/,
+    )
+  await assert.rejects(
+    db.order.create({ data: f.orderData({ subscriptionId: randomUUID() }) }),
+    /foreign key/i,
+  )
+  await assert.rejects(
+    db.order.create({
+      data: f.orderData({ renewalRequestHash: 'f'.repeat(64) }),
+    }),
+    /Order_renewal_snapshot_check/,
+  )
+  assert.deepEqual(await orders(f), [])
+  const row = await db.order.create({ data: f.orderData() })
+  assert.equal(row.subscriptionId, f.subscription.id)
+  await assert.rejects(
+    db.order.delete({ where: { id: row.id } }),
+    /ORDER_DELETE_FORBIDDEN/,
+  )
+})
+
+test('explicit subscription and trusted terms create a frozen, atomic V1 without changing entitlement', async () => {
+  const f = await newFixture()
+  const other = await newFixture()
+  const second = await db.subscription.create({
+    data: {
+      userId: f.buyer.id,
+      productId: f.product.id,
+      sourceType: 'ADMIN',
+      productNameSnapshot: 'Another subscription',
+      productTypeSnapshot: 'SUBSCRIPTION',
+      priceSnapshotFen: 100,
+      termSnapshot: 'Another period',
+      renewalPriceFen: 100,
+      startedAt: f.subscription.startedAt,
+      expiresAt: f.subscription.expiresAt,
+    },
+  })
+  assert.deepEqual(await orders(f), [])
+  await assert.rejects(
+    create(other.buyer.id, f.subscription.id, randomUUID(), f.terms),
+    hasCode('NOT_FOUND'),
+  )
+  await assert.rejects(
+    confirm({ ...f, terms: { ...f.terms, productId: other.product.id } }),
+    hasCode('RENEWAL_PRODUCT_MISMATCH'),
+  )
+  await assert.rejects(confirm({ ...f, terms: { ...f.terms, amountFen: 0 } }))
+  const disabled = await db.user.update({
+    where: { id: other.buyer.id },
+    data: { status: 'DISABLED' },
+  })
+  await assert.rejects(
+    create(disabled.id, other.subscription.id, randomUUID(), other.terms),
+    hasCode('ACCOUNT_NOT_ELIGIBLE'),
+  )
+  const key = randomUUID()
+  await db.product.update({
+    where: { id: f.product.id },
+    data: { priceFen: 3100 },
+  })
+  const lower = await dbTime()
+  const response = await confirm(f, key)
+  const upper = await dbTime()
+  const [order] = await orders(f)
+  assert(order.createdAt >= lower && order.createdAt <= upper)
+  assert.equal(
+    Date.parse(response.order.expiresAt) - order.createdAt.getTime(),
+    day,
+  )
+  assert.equal(order.id, response.order.id)
+  assert.match(order.orderNo, /^[1-9][0-9]{8}$/)
+  assert.equal(order.subscriptionId, f.subscription.id)
+  assert.equal(order.productId, f.product.id)
+  assert.equal(order.source, 'USER')
+  assert.equal(order.kind, 'RENEWAL')
+  assert.equal(order.hidden, false)
+  assert.equal(order.createdByUserId, f.buyer.id)
+  assert.equal(order.amountFen, f.terms.amountFen)
+  assert.equal(order.priceSnapshotFen, f.subscription.priceSnapshotFen)
+  assert.equal(order.renewalPriceSnapshotFen, f.terms.amountFen)
+  assert.equal(order.servicePeriodCountSnapshot, f.terms.servicePeriodCount)
+  assert.equal(order.paymentStatus, 'UNPAID')
+  assert.equal(order.fulfillmentStatus, 'NOT_STARTED')
+  assert.equal(order.formData, null)
+  assert.equal(order.renewalPeriodStartAt, null)
+  const [revision] = await db.orderRevision.findMany({
+    where: { orderId: order.id },
+  })
+  const history = orderSnapshotV1.parse(revision.snapshotJson)
+  assert.equal(revision.version, 1)
+  assert.equal(revision.actorUserId, f.buyer.id)
+  assert.equal(history.order.subscriptionId, f.subscription.id)
+  assert.equal(history.order.priceSnapshotFen, f.subscription.priceSnapshotFen)
+  assert.equal(history.order.renewalPriceSnapshotFen, f.terms.amountFen)
+  assert.equal(
+    await db.orderEvent.count({
+      where: { orderId: order.id, eventType: 'ORDER_CREATED' },
+    }),
+    1,
+  )
+  assert.equal(
+    await db.paymentTransaction.count({ where: { orderId: order.id } }),
+    0,
+  )
+  assert.equal(
+    await db.adminAuditLog.count({ where: { entityId: order.id } }),
+    0,
+  )
+  assert.equal(
+    await db.order.count({ where: { subscriptionId: second.id } }),
+    0,
+  )
+  assert.deepEqual(
+    await db.subscription.findUnique({ where: { id: f.subscription.id } }),
+    f.subscription,
+  )
+  assert.deepEqual(await confirm(f, key), response)
+  await assert.rejects(
+    create(f.buyer.id, second.id, key, f.terms),
+    hasCode('IDEMPOTENCY_CONFLICT'),
+  )
+  await assert.rejects(
+    confirm({ ...f, terms: { ...f.terms, amountFen: 1751 } }, key),
+    hasCode('IDEMPOTENCY_CONFLICT'),
+  )
+})
+
+test('different and identical keys race on the same subscription and leave one unmodified order', async () => {
+  const f = await newFixture()
+  const first = randomUUID(),
+    second = randomUUID(),
+    third = randomUUID()
+  const results = await Promise.all(
+    [first, second, first, third, second].map((key) => confirm(f, key)),
+  )
+  assert(results.every((result) => result.order.id === results[0].order.id))
+  const reused = await confirm(f)
+  assert.deepEqual(reused, results[0])
+  const [row] = await orders(f)
+  assert.equal((await orders(f)).length, 1)
+  assert.equal(row.version, 1)
+  assert.equal(await db.orderRevision.count({ where: { orderId: row.id } }), 1)
+  assert.equal(await db.orderEvent.count({ where: { orderId: row.id } }), 1)
+  assert.equal(
+    await db.idempotencyRecord.count({ where: { actorUserId: f.buyer.id } }),
+    4,
+  )
+})
+
+test('locking reads retry a real InnoDB deadlock under the shared Serializable transaction', async () => {
+  const f = await newFixture()
+  const unrelated = await newFixture()
+  let locked!: () => void
+  let acquiring!: () => void
+  const ready = new Promise<void>((resolve) => {
+    locked = resolve
+  })
+  const lockAttempt = new Promise<void>((resolve) => {
+    acquiring = resolve
+  })
+  let attempts = 0
+  const contender = db.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM Subscription WHERE id = ${f.subscription.id} FOR UPDATE`
+      await tx.product.update({
+        where: { id: unrelated.product.id },
+        data: { sortOrder: { increment: 1 } },
+      })
+      locked()
+      await lockAttempt
+      await tx.$queryRaw`SELECT id FROM User WHERE id = ${f.buyer.id} FOR UPDATE`
+    },
+    { timeout: 12_000 },
+  )
+  const wrapped = interceptTransactions(async (tx, action) => {
+    attempts++
+    return action(
+      new Proxy(tx, {
+        get(target, property, receiver) {
+          if (property === '$queryRaw')
+            return (sql: TemplateStringsArray, ...values: unknown[]) => {
+              const execution = target.$queryRaw(sql, ...values)
+              if (sql.join('').includes('SELECT id FROM Subscription'))
+                acquiring()
+              return execution
+            }
+          return Reflect.get(target, property, receiver)
+        },
+      }),
+    )
+  })
+  await ready
+  const [response] = await Promise.all([
+    renewalOrderCreationService(wrapped)(
+      f.buyer.id,
+      f.subscription.id,
+      randomUUID(),
+      f.terms,
+    ),
+    contender,
+  ])
+  assert(
+    attempts > 1,
+    'Expected a database deadlock and a retried application transaction',
+  )
+  assert.deepEqual(
+    (await orders(f)).map((row) => row.id),
+    [response.order.id],
+  )
+})
+
+function atTime(time: Date) {
+  return renewalOrderCreationService(
+    interceptTransactions(async (tx, action) => {
+      await tx.$executeRaw`SET timestamp = ${time.getTime() / 1000}`
+      try {
+        return await action(tx)
+      } finally {
+        await tx.$executeRaw`SET timestamp = DEFAULT`
+      }
+    }),
+  )
+}
+
+test('at the exact UTC deadline confirmation cancels the old pending order and creates one replacement', async () => {
+  const f = await renewalFixture(db, new Date('2025-01-01T00:00:00Z'))
+  await subscriptionService(db).autoTerminate()
+  const expiredSubscription = await db.subscription.findUniqueOrThrow({
+    where: { id: f.subscription.id },
+  })
+  assert.equal(expiredSubscription.status, 'TERMINATED')
+  assert.deepEqual(await orders(f), [])
+  const fixed = new Date('2031-07-01T12:00:00.000Z')
+  const originalKey = randomUUID()
+  const first = await atTime(fixed)(
+    f.buyer.id,
+    f.subscription.id,
+    originalKey,
+    f.terms,
+  )
+  const deadline = new Date(fixed.getTime() + day)
+  assert.equal(first.order.createdAt, fixed.toISOString())
+  assert.equal(first.order.expiresAt, deadline.toISOString())
+  const justBefore = new Date(deadline.getTime() - 1)
+  assert.deepEqual(
+    await atTime(justBefore)(
+      f.buyer.id,
+      f.subscription.id,
+      randomUUID(),
+      f.terms,
+    ),
+    first,
+  )
+  const pending = await db.order.update({
+    where: { id: first.order.id },
+    data: { paymentStatus: 'PENDING_VERIFICATION', version: { increment: 1 } },
+  })
+  const receipt = await db.paymentTransaction.create({
+    data: {
+      orderId: pending.id,
+      kind: 'PAYMENT',
+      channel: 'CASH',
+      amountFen: pending.amountFen,
+      status: 'PENDING',
+      occurredAt: fixed,
+      createdByAdminId: f.buyer.id,
+    },
+  })
+  const replacement = await atTime(deadline)(
+    f.buyer.id,
+    f.subscription.id,
+    randomUUID(),
+    f.terms,
+  )
+  assert.notEqual(replacement.order.id, pending.id)
+  assert.equal(replacement.order.createdAt, deadline.toISOString())
+  assert.equal(
+    Date.parse(replacement.order.expiresAt),
+    deadline.getTime() + day,
+  )
+  const old = await db.order.findUniqueOrThrow({ where: { id: pending.id } })
+  assert.equal(old.version, pending.version + 1)
+  assert.equal(old.paymentStatus, 'UNPAID')
+  assert.equal(old.fulfillmentStatus, 'CANCELLED')
+  assert.equal(old.cancellationReason, 'PAYMENT_TIMEOUT')
+  assert.deepEqual(old.cancelledAt, deadline)
+  assert.equal(old.subscriptionId, pending.subscriptionId)
+  assert.equal(old.kind, pending.kind)
+  assert.deepEqual(old.createdAt, pending.createdAt)
+  assert.equal(
+    (
+      await db.paymentTransaction.findUniqueOrThrow({
+        where: { id: receipt.id },
+      })
+    ).status,
+    'FAILED',
+  )
+  const revision = await db.orderRevision.findUniqueOrThrow({
+    where: { orderId_version: { orderId: old.id, version: old.version } },
+  })
+  assert.equal(revision.actorType, 'SYSTEM')
+  assert.equal(revision.reason, 'PAYMENT_TIMEOUT')
+  assert.equal(
+    await db.orderEvent.count({
+      where: { orderId: old.id, eventType: 'CANCELLED', actorType: 'SYSTEM' },
+    }),
+    1,
+  )
+  assert.deepEqual(await confirm(f, originalKey), first)
+  assert.deepEqual(
+    await db.subscription.findUnique({ where: { id: f.subscription.id } }),
+    expiredSubscription,
+  )
+})
+
+test('unlisted products can renew, while archive prevents creation and replacement', async () => {
+  const f = await newFixture()
+  assert.equal(f.product.listed, false)
+  assert.equal(f.product.archivedAt, null)
+  const key = randomUUID()
+  const first = await confirm(f, key)
+  const archived = await newFixture()
+  for (const product of [f.product, archived.product]) {
+    await db.product.update({
+      where: { id: product.id },
+      data: { archivedAt: await dbTime() },
+    })
+  }
+  await assert.rejects(confirm(archived), hasCode('PRODUCT_ARCHIVED'))
+  assert.deepEqual(await orders(archived), [])
+  assert.deepEqual(await confirm(f, key), first)
+  assert.deepEqual(await confirm(f), first)
+  await db.order.update({
+    where: { id: first.order.id },
+    data: {
+      fulfillmentStatus: 'CANCELLED',
+      cancelledAt: await dbTime(),
+      version: { increment: 1 },
+    },
+  })
+  await assert.rejects(confirm(f), hasCode('PRODUCT_ARCHIVED'))
+  assert.equal((await orders(f)).length, 1)
+})
+
+async function paymentAdmin() {
+  return db.user.create({
+    data: {
+      ...(await activeCredentials()),
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      loginEmail: randomUUID() + '@example.test',
+    },
+  })
+}
+
+async function paidRenewal(f: Fixture, past: Date, adminId: string) {
+  const paid = await db.order.create({
+    data: f.orderData({
+      createdAt: past,
+      paymentStatus: 'PAID',
+      fulfillmentStatus: 'PROCESSING',
+      paidAt: past,
+      paymentConfirmedAt: new Date(past.getTime() + 1000),
+    }),
+  })
+  const receipt = {
+    orderId: paid.id,
+    kind: 'PAYMENT',
+    status: 'CONFIRMED',
+    channel: 'CASH',
+    amountFen: paid.amountFen,
+    occurredAt: paid.paidAt!,
+    confirmedAt: paid.paymentConfirmedAt!,
+    createdByAdminId: adminId,
+    confirmedByAdminId: adminId,
+  } satisfies Prisma.PaymentTransactionUncheckedCreateInput
+  return { paid, receipt }
+}
+
+test('paid renewal becomes reusable exactly at its database UTC confirmation time', async () => {
+  const f = await newFixture()
+  const { paid, receipt } = await paidRenewal(
+    f,
+    new Date('2031-07-01T12:00:00.000Z'),
+    (await paymentAdmin()).id,
+  )
+  await db.paymentTransaction.create({ data: receipt })
+  const args = [f.buyer.id, f.subscription.id, randomUUID(), f.terms] as const
+  const oneMillisecondBefore = new Date(receipt.confirmedAt.getTime() - 1)
+  await assert.rejects(
+    atTime(oneMillisecondBefore)(...args),
+    hasCode('RENEWAL_ORDER_CONFLICT'),
+  )
+  assert.deepEqual(await orders(f), [paid])
+  assert.equal(
+    await db.idempotencyRecord.count({ where: { actorUserId: f.buyer.id } }),
+    0,
+  )
+  assert.equal((await atTime(receipt.confirmedAt)(...args)).order.id, paid.id)
+  assert.deepEqual(await orders(f), [paid])
+})
+
+test('inconsistent payment evidence blocks reuse and replacement of paid renewals', async (t) => {
+  const past = new Date((await dbTime()).getTime() - 2 * day)
+  const admin = await paymentAdmin()
+  const cases: Record<
+    string,
+    Partial<Prisma.PaymentTransactionUncheckedCreateInput>[]
+  > = {
+    missing: [],
+    amount: [{ amountFen: 1 }],
+    occurrence: [{ occurredAt: new Date(past.getTime() - 1) }],
+    confirmation: [{ confirmedAt: new Date(past.getTime() + 1001) }],
+    duplicate: [{}, {}],
+    pending: [
+      {},
+      { status: 'PENDING', confirmedAt: null, confirmedByAdminId: null },
+    ],
+    refund: [{}, { kind: 'REFUND' }],
+  }
+  for (const [name, overrides] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const f = await newFixture()
+      const { paid, receipt } = await paidRenewal(f, past, admin.id)
+      for (const extra of overrides) {
+        await db.paymentTransaction.create({ data: { ...receipt, ...extra } })
+      }
+      await assert.rejects(confirm(f), hasCode('RENEWAL_ORDER_CONFLICT'))
+      assert.deepEqual(await orders(f), [paid])
+      assert.equal(
+        await db.idempotencyRecord.count({
+          where: { actorUserId: f.buyer.id },
+        }),
+        0,
+      )
+    })
+  }
+})
+
+test('unexpired pending and older confirmed paid renewals are reused, and a refund blocks creation', async () => {
+  const now = await dbTime()
+  const f = await newFixture(),
+    g = await newFixture(),
+    h = await newFixture()
+  const pending = await db.order.create({
+    data: f.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
+  })
+  const past = new Date(now.getTime() - 2 * day)
+  const { paid, receipt } = await paidRenewal(
+    g,
+    past,
+    (await paymentAdmin()).id,
+  )
+  await db.paymentTransaction.create({ data: receipt })
+  const refund = await db.order.create({
+    data: h.orderData({
+      createdAt: past,
+      paymentStatus: 'REFUND_PENDING',
+      fulfillmentStatus: 'CANCELLED',
+      paidAt: past,
+      paymentConfirmedAt: past,
+      cancelledAt: now,
+    }),
+  })
+  assert.equal((await confirm(f)).order.id, pending.id)
+  assert.equal((await confirm(g)).order.id, paid.id)
+  await assert.rejects(confirm(h), hasCode('RENEWAL_REFUND_PENDING'))
+  await sweep()
+  assert.deepEqual(await orders(g), [paid])
+  assert.deepEqual(await orders(h), [refund])
+  const history = await db.order.update({
+    where: { id: refund.id },
+    data: { version: { increment: 1 }, paymentStatus: 'REFUNDED' },
+  })
+  assert.notEqual((await confirm(h)).order.id, history.id)
+  assert.equal((await orders(h)).length, 2)
+  assert.deepEqual(await orders(f), [pending])
+})
+
+test('worker and confirmation race, only SYSTEM may cancel renewals, and expiry history is not duplicated', async () => {
+  const f = await newFixture()
+  const now = await dbTime()
+  const old = await db.order.create({
+    data: f.orderData({
+      createdAt: new Date(now.getTime() - day),
+      paymentStatus: 'PENDING_VERIFICATION',
+    }),
+  })
+  for (const access of [customer, { scope: 'management' } as const])
+    await assert.rejects(
+      cancel(
+        access,
+        { expectedVersion: old.version, reason: 'Fictional cancellation' },
+        old.id,
+        f.buyer.id,
+        randomUUID(),
+        randomUUID(),
+      ),
+      hasCode('ORDER_NOT_CANCELLABLE'),
+    )
+  const [response, one, two] = await Promise.all([confirm(f), sweep(), sweep()])
+  assert.equal(one.failed + two.failed, 0)
+  assert.equal((await sweep()).failed, 0)
+  const records = await orders(f)
+  assert.equal(records.length, 2)
+  assert.equal(records.find((row) => row.id === old.id)?.version, 2)
+  assert.equal(
+    records.find((row) => row.id === old.id)?.fulfillmentStatus,
+    'CANCELLED',
+  )
+  assert.equal(
+    records.find((row) => row.id === response.order.id)?.fulfillmentStatus,
+    'NOT_STARTED',
+  )
+  assert.equal(
+    await db.orderEvent.count({
+      where: { orderId: old.id, eventType: 'CANCELLED' },
+    }),
+    1,
+  )
+  assert.equal(await db.orderRevision.count({ where: { orderId: old.id } }), 1)
+  assert.deepEqual(
+    await db.subscription.findUnique({ where: { id: f.subscription.id } }),
+    f.subscription,
+  )
+  const workerOnly = await newFixture()
+  const unpaid = await db.order.create({
+    data: workerOnly.orderData({
+      createdAt: new Date(now.getTime() - day),
+    }),
+  })
+  assert.equal((await sweep()).failed, 0)
+  assert.equal(
+    (await db.order.findUniqueOrThrow({ where: { id: unpaid.id } }))
+      .cancellationReason,
+    'PAYMENT_TIMEOUT',
+  )
+  assert.notEqual((await confirm(workerOnly)).order.id, unpaid.id)
+})
+
+test('failing final idempotency write rolls back expiry, replacement, history and preserves entitlement', async () => {
+  const f = await newFixture()
+  const before = await db.order.create({
+    data: f.orderData({
+      createdAt: new Date((await dbTime()).getTime() - day),
+    }),
+  })
+  const key = randomUUID()
+  const project = process.env.FOUNDATION_DB_TEST
+  const sql = (statement: string) =>
+    execFileSync(
+      'docker',
+      [
+        'exec',
+        '-i',
+        project + '-mysql-1',
+        'sh',
+        '-c',
+        'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --user=root --database=foundation_test',
+      ],
+      { input: statement, stdio: 'pipe', timeout: 10_000 },
+    )
+  try {
+    sql(
+      "CREATE TRIGGER T28_test_failure BEFORE INSERT ON IdempotencyRecord FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'ISOLATED_T28_FAILURE';",
+    )
+    await assert.rejects(confirm(f, key), /ISOLATED_T28_FAILURE/)
+  } finally {
+    sql('DROP TRIGGER IF EXISTS T28_test_failure;')
+  }
+  assert.deepEqual(await orders(f), [before])
+  assert.equal(await db.orderEvent.count({ where: { orderId: before.id } }), 0)
+  assert.equal(
+    await db.orderRevision.count({ where: { orderId: before.id } }),
+    0,
+  )
+  assert.equal(
+    await db.idempotencyRecord.count({
+      where: {
+        actorUserId: f.buyer.id,
+        keyHash: createHash('sha256').update(key).digest('hex'),
+      },
+    }),
+    0,
+  )
+  assert.deepEqual(
+    await db.subscription.findUnique({ where: { id: f.subscription.id } }),
+    f.subscription,
+  )
+  assert.notEqual((await confirm(f, key)).order.id, before.id)
+})
