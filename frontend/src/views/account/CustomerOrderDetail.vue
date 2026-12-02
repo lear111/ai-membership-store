@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { ApiError } from '../../api/client'
 import { OrderRequest } from '../../api/orders'
 import {
@@ -23,9 +23,11 @@ import {
 } from '../admin/orders/state'
 import {
   canCancel,
+  canRepurchaseAfterRenewal,
   customerPaymentLabels,
   orderStatus,
   paymentTimeLeft,
+  renewalReachedDeadline,
   safeFrozenForm,
   timeline,
   useNarrowOrderDialog,
@@ -54,6 +56,7 @@ const draft = ref<FormData>({})
 const reason = ref('')
 const receivedAt = ref(0)
 const clock = useOrderClock()
+const checkedAtDeadline = ref(false)
 const mobile = useNarrowOrderDialog()
 const request = new OrderRequest<CustomerOrder>()
 const snapshot = computed(() =>
@@ -73,15 +76,16 @@ const hasMerchantRemark = computed(() =>
 const date = (value: string) =>
   props.guidance ? businessDate(value, props.guidance.businessTimezone) : '—'
 
-async function load() {
+async function load(keepVisible = false) {
   loading.value = true
   error.value = ''
-  order.value = undefined
+  if (!keepVisible) order.value = undefined
   try {
     const result = await readCustomerOrder(props.id)
     receivedAt.value = performance.now()
     order.value = result.order
   } catch (cause) {
+    if (keepVisible) return
     error.value =
       cause instanceof ApiError && cause.status === 404
         ? '订单不存在。'
@@ -90,6 +94,27 @@ async function load() {
     loading.value = false
   }
 }
+
+watch([clock, mode, busy, uncertain], () => {
+  const current = order.value
+  if (
+    !current ||
+    loading.value ||
+    checkedAtDeadline.value ||
+    busy.value ||
+    uncertain.value ||
+    !renewalReachedDeadline(current, receivedAt.value, clock.value)
+  )
+    return
+  checkedAtDeadline.value = true
+  mode.value = 'detail'
+  order.value = {
+    ...current,
+    fulfillmentStatus: 'EXPIRED',
+    remainingSeconds: 0,
+  }
+  void load(true)
+})
 
 function begin(action: 'edit' | 'cancel' | 'claim') {
   mode.value = action
@@ -197,7 +222,7 @@ onMounted(load)
     <p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="loading" role="status">正在读取订单…</p>
     <p v-else-if="error" role="alert" class="form-error">
-      {{ error }} <ElButton link @click="load">重试详情</ElButton>
+      {{ error }} <ElButton link @click="load()">重试详情</ElButton>
     </p>
     <div v-else-if="order" class="customer-order-detail">
       <header class="order-hero">
@@ -225,7 +250,18 @@ onMounted(load)
         </p>
         <p v-if="orderStatus(order) === '付款待核实'" class="order-notice">
           已提交付款核实，请勿重复转账。管理员确认实际到账后才会处理订单。
-          订单创建满 24 小时未核实可能自动取消。如已转账，请联系商家线下处理。
+          <template v-if="order.renewalDeadlineAt">
+            到达续费截止后，未完成订单转入待核对。
+          </template>
+          <template v-else>
+            订单创建满 24 小时未核实可能自动取消。如已转账，请联系商家线下处理。
+          </template>
+        </p>
+        <p v-if="canRepurchaseAfterRenewal(order)" class="order-notice">
+          这次续费已结案，原订阅未续上。仍需服务可<RouterLink
+            :to="{ name: 'catalog' }"
+            >前往商城重新购买</RouterLink
+          >。
         </p>
         <p
           v-if="order.fulfillmentStatus === 'CANCELLED' && order.amountFen > 0"

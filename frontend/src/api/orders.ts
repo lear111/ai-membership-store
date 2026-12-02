@@ -45,6 +45,7 @@ export interface AdminOrder {
   expiresAt: string
   remainingSeconds: number
   renewalDeadlineAt?: string
+  renewalClockAt?: string
   internalNote: string | null
   customer: {
     id: string

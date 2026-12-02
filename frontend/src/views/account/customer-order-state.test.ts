@@ -2,8 +2,10 @@ import { expect, test } from 'vitest'
 import type { CustomerOrder } from '../../api/customer-orders'
 import {
   canCancel,
+  canRepurchaseAfterRenewal,
   orderStatus,
   paymentTimeLeft,
+  renewalReachedDeadline,
   safeFrozenForm,
   timeline,
 } from './customer-order-state'
@@ -57,6 +59,52 @@ test('countdown derives exclusively from server seconds and elapsed monotonic ti
     ),
   ).toBe(0)
   expect(paymentTimeLeft({ ...order, amountFen: 0 }, 100, 100)).toBe(0)
+})
+
+test('open renewal details use the database reference clock for every unresolved payment state', () => {
+  const renewal = {
+    ...order,
+    kind: 'RENEWAL' as const,
+    renewalClockAt: '2026-11-02T07:59:59.000Z',
+    renewalDeadlineAt: order.expiresAt,
+  }
+  for (const paymentStatus of [
+    'UNPAID',
+    'PENDING_VERIFICATION',
+    'NOT_REQUIRED',
+    'PAID',
+  ] as const) {
+    expect(
+      renewalReachedDeadline({ ...renewal, paymentStatus }, 100, 1099),
+    ).toBe(false)
+    expect(
+      renewalReachedDeadline({ ...renewal, paymentStatus }, 100, 1100),
+    ).toBe(true)
+  }
+  expect(renewalReachedDeadline(order, 100, 1100)).toBe(false)
+  for (const fulfillmentStatus of [
+    'CANCELLED',
+    'COMPLETED',
+    'EXPIRED',
+  ] as const)
+    expect(
+      renewalReachedDeadline({ ...renewal, fulfillmentStatus }, 100, 1100),
+    ).toBe(false)
+  expect(
+    canRepurchaseAfterRenewal({ ...renewal, fulfillmentStatus: 'EXPIRED' }),
+  ).toBe(false)
+  const closed = {
+    ...renewal,
+    fulfillmentStatus: 'CANCELLED' as const,
+    cancelledAt: order.expiresAt,
+  }
+  expect(
+    canRepurchaseAfterRenewal({ ...closed, paymentStatus: 'REFUND_PENDING' }),
+  ).toBe(false)
+  expect(
+    canRepurchaseAfterRenewal({ ...closed, paymentStatus: 'REFUNDED' }),
+  ).toBe(true)
+  expect(canRepurchaseAfterRenewal(closed)).toBe(true)
 })
 
 test('legacy transactions, refund statuses and zero orders never gain a payable timer', () => {

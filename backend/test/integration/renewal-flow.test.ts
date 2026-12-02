@@ -11,6 +11,7 @@ import {
   tokenHash,
 } from '../../src/modules/auth/security.ts'
 import { subscriptionService } from '../../src/modules/subscriptions/service.ts'
+import { orderTimeoutService } from '../../src/modules/orders/timeout.ts'
 import { wechatPaymentService } from '../../src/modules/settings/wechat-payment.ts'
 import { renewalFixture } from './renewal-fixture.ts'
 import { activeCredentials, integrationEnvironment } from './support.ts'
@@ -538,22 +539,77 @@ test('late verification cannot justify pre-cutoff fulfillment and reconciliation
 
   const racing = await expired('PAID')
   const endpoint = manage(racing.order.id, 'renewal-reconciliation')
+  await orderTimeoutService(db)()
+  const frozen = await db.order.findUniqueOrThrow({
+    where: { id: racing.order.id },
+  })
+  assert.equal(frozen.fulfillmentStatus, 'EXPIRED')
+  const stale = await request(endpoint, adminCookie, {
+    ...complete,
+    expectedVersion: racing.order.version,
+    fulfilledAt: racing.performedAt,
+  })
+  assert.equal(stale.body.error.code, 'VERSION_CONFLICT')
   const [completed, refund] = await Promise.all([
     request(endpoint, adminCookie, {
       ...complete,
-      expectedVersion: 1,
+      expectedVersion: frozen.version,
       fulfilledAt: racing.performedAt,
     }),
     request(endpoint, adminCookie, {
       outcome: 'REFUND_PENDING',
-      expectedVersion: 1,
+      expectedVersion: frozen.version,
       reason: '已核实全额到账',
     }),
   ])
-  assert.deepEqual([completed.status, refund.status].sort(), [200, 409])
+  assert.deepEqual(
+    [completed.status, refund.status].sort(),
+    [200, 409],
+    JSON.stringify(
+      [completed, refund].map((result) => ({
+        status: result.status,
+        code: result.body.error?.code,
+      })),
+    ),
+  )
   const entitlement = await loadSubscription(racing.f.subscription.id)
   assert.equal(
     entitlement.earlyRenewalOrderId,
     completed.status === 200 ? racing.order.id : null,
+  )
+  assert.equal(
+    await db.orderEvent.count({
+      where: {
+        orderId: racing.order.id,
+        eventType: { in: ['COMPLETED', 'CANCELLED'] },
+      },
+    }),
+    1,
+  )
+})
+
+test('repurchase is offered after natural expiry only once unresolved renewal orders are settled', async () => {
+  const { order, f } = await expired()
+  const customer = await session(f.buyer.id)
+  const quotePath = customerPath(f.subscription.id) + '/renewal-quote'
+  assert.equal(
+    (await ok(quotePath, customer)).order.fulfillmentStatus,
+    'EXPIRED',
+  )
+  const detail = await ok('/customer/orders/' + order.id, customer)
+  assert.equal(
+    detail.order.renewalDeadlineAt,
+    f.subscription.expiresAt.toISOString(),
+  )
+  assert(Date.parse(detail.order.renewalClockAt) >= +f.subscription.expiresAt)
+  await subscriptionService(db).autoTerminate()
+  await ok(manage(order.id, 'renewal-reconciliation'), adminCookie, {
+    expectedVersion: 1,
+    outcome: 'NO_PAYMENT',
+    reason: '未收款也未履约',
+  })
+  assert.equal(
+    (await request(quotePath, customer)).body.error.code,
+    'RENEWAL_SUBSCRIPTION_EXPIRED',
   )
 })

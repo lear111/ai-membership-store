@@ -91,6 +91,30 @@ export function paymentTimeLeft(
   )
 }
 
+export function renewalReachedDeadline(
+  order: CustomerOrder,
+  receivedAt: number,
+  clock: number,
+) {
+  return (
+    !!order.renewalDeadlineAt &&
+    !!order.renewalClockAt &&
+    !['EXPIRED', 'COMPLETED', 'CANCELLED'].includes(order.fulfillmentStatus) &&
+    Date.parse(order.renewalClockAt) + Math.max(0, clock - receivedAt) >=
+      Date.parse(order.renewalDeadlineAt)
+  )
+}
+
+export function canRepurchaseAfterRenewal(order: CustomerOrder) {
+  return (
+    order.fulfillmentStatus === 'CANCELLED' &&
+    !!order.renewalDeadlineAt &&
+    !!order.cancelledAt &&
+    Date.parse(order.cancelledAt) >= Date.parse(order.renewalDeadlineAt) &&
+    ['UNPAID', 'NOT_REQUIRED', 'REFUNDED'].includes(order.paymentStatus)
+  )
+}
+
 export function countdown(seconds: number) {
   return [
     Math.floor(seconds / 3600),

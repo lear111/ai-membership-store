@@ -195,7 +195,7 @@ try {
       refundsOnly ||
       fulfillmentOnly) &&
     !browserMode &&
-    !(fulfillmentOnly && process.argv.includes('--focused'))
+    !process.argv.includes('--focused')
   )
     // Read assertions intentionally count every visible order. Keep their
     // pristine fixtures separate from the append-only edit/creation histories.
@@ -804,6 +804,8 @@ try {
         process.execPath,
         [
           '--test',
+          // Both suites exercise schema-wide workers against this fixture database.
+          '--test-concurrency=1',
           'test/integration/renewal-orders.test.ts',
           'test/integration/renewal-flow.test.ts',
         ],

@@ -68,6 +68,7 @@ function filter(value: (typeof filters)[number]) {
 const router = useRouter()
 const quote = shallowRef<RenewalQuote>()
 const renewalError = ref('')
+const renewalEnded = ref(false)
 const renewalBusy = ref(false)
 let renewalKey = ''
 const detailId = ref('')
@@ -83,6 +84,7 @@ async function openDetail(id: string) {
   detail.value = undefined
   quote.value = undefined
   renewalError.value = ''
+  renewalEnded.value = false
   renewalKey = ''
   detailLoading.value = true
   detailError.value = ''
@@ -110,6 +112,7 @@ async function runRenewal(confirm: boolean) {
   if (confirm && !original) return
   renewalBusy.value = true
   renewalError.value = ''
+  renewalEnded.value = false
   try {
     const result =
       confirm && original
@@ -126,9 +129,15 @@ async function runRenewal(confirm: boolean) {
     renewalKey = crypto.randomUUID()
     if (confirm) renewalError.value = '续费价格已变更，请核对新报价后再次确认。'
   } catch (error) {
-    if (seq === detailSequence)
+    if (seq === detailSequence) {
+      if (error instanceof ApiError && error.code === 'RENEWAL_WINDOW_CLOSED')
+        quote.value = undefined
+      renewalEnded.value =
+        error instanceof ApiError &&
+        error.code === 'RENEWAL_SUBSCRIPTION_EXPIRED'
       renewalError.value =
         error instanceof Error ? error.message : '无法取得续费报价'
+    }
   } finally {
     renewalBusy.value = false
   }
@@ -280,6 +289,9 @@ onBeforeUnmount(() => {
             >
           </template>
           <p v-if="renewalError" role="status">{{ renewalError }}</p>
+          <RouterLink v-if="renewalEnded" :to="{ name: 'catalog' }"
+            >前往商城重新购买</RouterLink
+          >
         </section>
         <h4>关联订单</h4>
         <RouterLink

@@ -32,6 +32,7 @@ export type CustomerOrder = Pick<
   | 'expiresAt'
   | 'remainingSeconds'
   | 'renewalDeadlineAt'
+  | 'renewalClockAt'
 >
 
 export interface OrderGuidance {

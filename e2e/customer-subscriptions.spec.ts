@@ -283,3 +283,39 @@ test('list loading, failure and retry use the own-subscription API', async ({
     page.getByText('暂无符合条件的订阅', { exact: true }),
   ).toBeVisible()
 })
+
+test('open pending renewal refreshes once at the database deadline and waits for reconciliation', async ({
+  page,
+  context,
+}) => {
+  const f = await renewalFixture(db)
+  const order = await db.order.create({
+    data: f.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
+  })
+  await signIn(context, f.buyer.id)
+  let reads = 0
+  await page.route('**/api/v1/customer/orders/' + order.id, async (route) => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    reads++
+    const deadline = Date.parse(payload.order.renewalDeadlineAt)
+    payload.order.renewalClockAt = new Date(
+      deadline + (reads === 1 ? -5000 : 0),
+    ).toISOString()
+    if (reads > 1) payload.order.fulfillmentStatus = 'EXPIRED'
+    await route.fulfill({ response, json: payload })
+  })
+  await page.clock.install()
+  await page.goto('/account/orders?orderId=' + order.id)
+  const dialog = page.getByRole('dialog', { name: '订单详情' })
+  await expect(dialog).toContainText('到达续费截止后，未完成订单转入待核对')
+  await expect(dialog).not.toContainText('创建满 24 小时')
+  await page.clock.runFor(6000)
+  await expect(dialog).toContainText('已到期，待核对')
+  await expect.poll(() => reads).toBe(2)
+  await page.clock.runFor(3000)
+  expect(reads).toBe(2)
+  await expect(
+    dialog.getByRole('link', { name: '前往商城重新购买' }),
+  ).toHaveCount(0)
+})
