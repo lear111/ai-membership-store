@@ -132,7 +132,7 @@ export function renewalOrderCreationService(database: PrismaClient) {
             !order.fulfilledAt
           ) {
             const payments = await lockedPaymentFacts(tx, order.id)
-            if (!hasConfirmedFullPayment(order, payments))
+            if (!(await hasConfirmedFullPayment(tx, order, payments)))
               throw new ApiError(
                 409,
                 'RENEWAL_ORDER_CONFLICT',

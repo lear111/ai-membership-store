@@ -296,6 +296,19 @@ test('locking reads retry a real InnoDB deadlock under the shared Serializable t
   )
 })
 
+function atTime(time: Date) {
+  return renewalOrderCreationService(
+    interceptTransactions(async (tx, action) => {
+      await tx.$executeRaw`SET timestamp = ${time.getTime() / 1000}`
+      try {
+        return await action(tx)
+      } finally {
+        await tx.$executeRaw`SET timestamp = DEFAULT`
+      }
+    }),
+  )
+}
+
 test('at the exact UTC deadline confirmation cancels the old pending order and creates one replacement', async () => {
   const f = await renewalFixture(db, new Date('2025-01-01T00:00:00Z'))
   await subscriptionService(db).autoTerminate()
@@ -306,17 +319,6 @@ test('at the exact UTC deadline confirmation cancels the old pending order and c
   assert.deepEqual(await orders(f), [])
   const fixed = new Date('2031-07-01T12:00:00.000Z')
   const originalKey = randomUUID()
-  const atTime = (time: Date) =>
-    renewalOrderCreationService(
-      interceptTransactions(async (tx, action) => {
-        await tx.$executeRaw`SET timestamp = ${time.getTime() / 1000}`
-        try {
-          return await action(tx)
-        } finally {
-          await tx.$executeRaw`SET timestamp = DEFAULT`
-        }
-      }),
-    )
   const first = await atTime(fixed)(
     f.buyer.id,
     f.subscription.id,
@@ -461,6 +463,29 @@ async function paidRenewal(f: Fixture, past: Date, adminId: string) {
   } satisfies Prisma.PaymentTransactionUncheckedCreateInput
   return { paid, receipt }
 }
+
+test('paid renewal becomes reusable exactly at its database UTC confirmation time', async () => {
+  const f = await newFixture()
+  const { paid, receipt } = await paidRenewal(
+    f,
+    new Date('2031-07-01T12:00:00.000Z'),
+    (await paymentAdmin()).id,
+  )
+  await db.paymentTransaction.create({ data: receipt })
+  const args = [f.buyer.id, f.subscription.id, randomUUID(), f.terms] as const
+  const oneMillisecondBefore = new Date(receipt.confirmedAt.getTime() - 1)
+  await assert.rejects(
+    atTime(oneMillisecondBefore)(...args),
+    hasCode('RENEWAL_ORDER_CONFLICT'),
+  )
+  assert.deepEqual(await orders(f), [paid])
+  assert.equal(
+    await db.idempotencyRecord.count({ where: { actorUserId: f.buyer.id } }),
+    0,
+  )
+  assert.equal((await atTime(receipt.confirmedAt)(...args)).order.id, paid.id)
+  assert.deepEqual(await orders(f), [paid])
+})
 
 test('inconsistent payment evidence blocks reuse and replacement of paid renewals', async (t) => {
   const past = new Date((await dbTime()).getTime() - 2 * day)

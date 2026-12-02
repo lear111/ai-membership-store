@@ -111,7 +111,8 @@ export function orderFulfillmentService(database: PrismaClient) {
         )
           throw ineligible()
         if (order.paymentStatus === 'PAID') {
-          if (!hasConfirmedFullPayment(order, payments)) throw ineligible()
+          if (!(await hasConfirmedFullPayment(tx, order, payments)))
+            throw ineligible()
         } else if (
           order.paymentStatus !== 'NOT_REQUIRED' ||
           order.amountFen !== 0 ||
@@ -168,8 +169,6 @@ export function orderFulfillmentService(database: PrismaClient) {
           { now: Date }[]
         >`SELECT UTC_TIMESTAMP(3) AS now`
         const now = clock!.now
-        if (order.paymentConfirmedAt && order.paymentConfirmedAt > now)
-          throw ineligible()
         let subscription: Subscription | undefined
         if (initial) {
           let expiresAt: Date
