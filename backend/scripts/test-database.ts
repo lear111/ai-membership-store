@@ -74,7 +74,7 @@ const creationOnly =
   purchaseOnly
 const invitationMigration = '20261124000000_customer_invitation_registration'
 const invitationUpgradeSnapshot = join(directory, 'invitation-upgrade.json')
-const renewalMigration = '20261201000000_customer_renewal_order_creator'
+const renewalMigration = '20261202000000_renewal_lifecycle'
 const renewalUpgradeSnapshot = join(directory, 'renewal-upgrade.json')
 const renewalUpgrade = renewalOnly && !requestedFreshInstall && !browserMode
 const previousMigrations = join(directory, 'previous-migrations')
@@ -913,7 +913,7 @@ try {
       try {
         const versions = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL');
         const tables = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()');
-        assert.equal(Number(versions[0].n), 16);
+        assert.equal(Number(versions[0].n), 17);
         assert.equal(Number(tables[0].n), 14);
         if (await db.user.count() === 0) {
           await db.user.create({ data: { loginEmail: 'model-fixture@example.com', role: 'ADMIN', status: 'DISABLED' } });

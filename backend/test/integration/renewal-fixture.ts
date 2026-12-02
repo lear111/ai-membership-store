@@ -4,7 +4,7 @@ import { activeCredentials } from './support.ts'
 
 export async function renewalFixture(
   db: PrismaClient,
-  expiresAt = new Date('2030-01-01T00:00:00Z'),
+  expiresAt = new Date(Date.now() + 4 * 86400000),
 ) {
   const buyer = await db.user.create({
     data: {
@@ -38,6 +38,12 @@ export async function renewalFixture(
       servicePeriodUnitSnapshot: 'MONTH',
       servicePeriodCountSnapshot: 2,
       startedAt: new Date('2024-01-01T00:00:00Z'),
+      billingRevision: 1,
+      billingAnchorAt: expiresAt,
+      billingTimezone: 'UTC',
+      earlyRenewalUsed: false,
+      currentPeriodStartAt: new Date(expiresAt.getTime() - 30 * 86400000),
+      currentPeriodEndAt: expiresAt,
       expiresAt,
     },
   })
@@ -51,6 +57,7 @@ export async function renewalFixture(
   const orderData = (
     extra: Partial<Prisma.OrderUncheckedCreateInput> = {},
   ): Prisma.OrderUncheckedCreateInput => ({
+    renewalDeadlineAt: expiresAt,
     orderNo: randomUUID(),
     userId: buyer.id,
     productId: product.id,

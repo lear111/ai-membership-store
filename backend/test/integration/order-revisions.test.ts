@@ -236,6 +236,7 @@ test('V1 snapshot uses exact versioned business whitelist, preserves JSON/nulls/
       'termSnapshot',
       'servicePeriodUnitSnapshot',
       'servicePeriodCountSnapshot',
+      'renewalDeadlineAt',
       'renewalPeriodStartAt',
       'renewalPeriodEndAt',
       'renewalForPeriodStartAt',

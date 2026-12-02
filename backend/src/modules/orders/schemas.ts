@@ -22,7 +22,14 @@ const filters = {
     ])
     .optional(),
   fulfillmentStatus: z
-    .enum(['NOT_STARTED', 'PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED'])
+    .enum([
+      'NOT_STARTED',
+      'PROCESSING',
+      'COMPLETED',
+      'FAILED',
+      'CANCELLED',
+      'EXPIRED',
+    ])
     .optional(),
   sort: z.enum(['asc', 'desc']).default('desc'),
   page: pageNumber(10000).default(1),

@@ -293,11 +293,13 @@ test('only three permanent order sources and append-only order records', async (
       assert.deepEqual(group('INSERT'), [
         'Order_new_source_insert',
         'Order_version_insert',
+        'Order_require_renewal_deadline',
       ])
       assert.deepEqual(group('UPDATE'), [
         'Order_renewal_immutable_update',
         'Order_source_immutable_update',
         'Order_version_update',
+        'Order_freeze_renewal_deadline',
       ])
       assert.deepEqual(group('DELETE'), [
         'Order_paid_renewal_delete',
@@ -312,6 +314,7 @@ test('only three permanent order sources and append-only order records', async (
         revisionTriggers.map((row) => [row.name, row.event, row.timing]).sort(),
         [
           ['OrderRevision_current_version_insert', 'INSERT', 'BEFORE'],
+          ['OrderRevision_renewal_deadline_insert', 'INSERT', 'BEFORE'],
           ['OrderRevision_immutable_update', 'UPDATE', 'BEFORE'],
           ['OrderRevision_immutable_delete', 'DELETE', 'BEFORE'],
         ].sort(),

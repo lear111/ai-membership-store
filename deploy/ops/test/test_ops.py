@@ -16,12 +16,44 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import monitor
+import backup
 from backup import release_migrations, verify_migrations
 from common import Failure
 from retention import retention_plan
 
 
 class OperationalTests(unittest.TestCase):
+    def test_inventory_requires_exact_triggers_for_each_reviewed_chain(self):
+        directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
+        scripts = sorted(directory.glob("*/migration.sql"))
+        tables = [["tables", name, "BASE TABLE", "InnoDB"] for name in sorted(backup.TABLES)]
+        original = {
+            "Order_renewal_immutable_update", "Order_paid_renewal_delete", "Order_new_source_insert",
+            "Order_source_immutable_update", "Order_delete_guard", "Order_version_insert",
+            "Order_version_update", "OrderRevision_current_version_insert",
+            "OrderRevision_immutable_update", "OrderRevision_immutable_delete",
+        }
+        added = {"Order_require_renewal_deadline", "Order_freeze_renewal_deadline",
+                 "OrderRevision_renewal_deadline_insert"}
+        for count in (14, 15, 16, 17):
+            expected = backup.migration_checksums({p.parent.name: p.read_bytes() for p in scripts[:count]})
+            migrations = [[name, next(iter(hashes)), 1, 1] for name, hashes in expected.items()]
+            required = original | added if count == 17 else original
+            variants = [required, required | {"unexpected"}, required - {"Order_delete_guard"},
+                        (required - {"Order_version_insert"}) | {"unexpected"}]
+            variants.extend(required ^ {name} for name in added)
+            for actual in variants:
+                with self.subTest(count=count, differing_names=sorted(required ^ actual)):
+                    triggers = [["triggers", name, name.split("_")[0], "INSERT", "BEFORE",
+                                 1, "fixture", "fixture@localhost"] for name in sorted(actual)]
+                    with patch.object(backup, "rows", side_effect=[
+                            tables + triggers, migrations, [["8.4.13", backup.DATABASE]]]):
+                        if actual == required:
+                            self.assertEqual(backup.inventory([], expected)["triggerCount"], len(required))
+                        else:
+                            with self.assertRaisesRegex(Failure, "^TRIGGERS_NOT_REVIEWED_CHAIN$"):
+                                backup.inventory([], expected)
+
     def test_migration_checksums_match_the_reviewed_sql_in_both_line_endings(self):
         directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
         expected = release_migrations(directory)
@@ -39,11 +71,11 @@ class OperationalTests(unittest.TestCase):
     def test_release_history_accepts_previous_archive_and_rejects_mixed_chain(self):
         directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
         current = release_migrations(directory)
-        self.assertEqual(len(current), 15)
+        self.assertEqual(len(current), 17)
         t25 = "20261124000000_customer_invitation_registration"
         with tempfile.TemporaryDirectory() as root:
             prior = Path(root)
-            for name in current.keys() - {t25}:
+            for name in sorted(current)[:14]:
                 target = prior / name / "migration.sql"
                 target.parent.mkdir()
                 target.write_bytes((directory / name / "migration.sql").read_bytes())

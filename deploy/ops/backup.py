@@ -41,11 +41,16 @@ TABLES = {
     "InvitationToken", "Order", "OrderEvent", "OrderRevision", "PaymentTransaction",
     "Product", "Session", "Subscription", "SubscriptionEvent", "User",
 }
-TRIGGERS = {
+BASE_TRIGGERS = {
     "Order_renewal_immutable_update", "Order_paid_renewal_delete",
     "Order_new_source_insert", "Order_source_immutable_update", "Order_delete_guard",
     "Order_version_insert", "Order_version_update", "OrderRevision_current_version_insert",
     "OrderRevision_immutable_update", "OrderRevision_immutable_delete",
+}
+RENEWAL_LIFECYCLE_MIGRATION = "20261202000000_renewal_lifecycle"
+RENEWAL_LIFECYCLE_TRIGGERS = {
+    "Order_require_renewal_deadline", "Order_freeze_renewal_deadline",
+    "OrderRevision_renewal_deadline_insert",
 }
 DUMP = [
     "--single-transaction", "--quick", "--skip-lock-tables", "--triggers",
@@ -107,7 +112,9 @@ def release_migrations(directory):
 def migration_checksums(scripts):
     # A historical restore uses the operations archive for that backup's release.
     t25 = "20261124000000_customer_invitation_registration"
-    if len(scripts) != (15 if t25 in scripts else 14):
+    additions = [t25, "20261201000000_customer_renewal_order_creator", RENEWAL_LIFECYCLE_MIGRATION]
+    present = [name for name in additions if name in scripts]
+    if present != additions[:len(present)] or len(scripts) != 14 + len(present):
         raise Failure("OPERATIONS_MIGRATIONS_MISSING")
     migrations = {}
     for name, sql in scripts.items():
@@ -149,7 +156,10 @@ def inventory(mysql, expected):
     if version != "8.4.13" or schema != DATABASE:
         raise Failure("MYSQL_VERSION_OR_SCHEMA")
     triggers = [row for row in data if row[0] == "triggers"]
-    if {row[1] for row in triggers} != TRIGGERS:
+    expected_triggers = BASE_TRIGGERS
+    if RENEWAL_LIFECYCLE_MIGRATION in expected:
+        expected_triggers = BASE_TRIGGERS | RENEWAL_LIFECYCLE_TRIGGERS
+    if {row[1] for row in triggers} != expected_triggers:
         raise Failure("TRIGGERS_NOT_REVIEWED_CHAIN")
     return {
         "mysqlVersion": version, "database": schema,

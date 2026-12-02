@@ -40,9 +40,8 @@ def systemd_output(values):
 
 def make_archive(path, count, sha, *, corrupt=False):
     entries = {"./release.json": json.dumps({"kind": "operations", "gitSha": sha}, indent=2).encode()}
-    for script in MIGRATIONS.glob("*/migration.sql"):
-        if count == 15 or script.parent.name != T25:
-            entries[f"./backend/prisma/migrations/{script.parent.name}/migration.sql"] = script.read_bytes()
+    for script in sorted(MIGRATIONS.glob("*/migration.sql"))[:count]:
+        entries[f"./backend/prisma/migrations/{script.parent.name}/migration.sql"] = script.read_bytes()
     entries["./SHA256SUMS"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in entries.items()
     ).encode()
@@ -60,7 +59,7 @@ class WindowsBackupTests(unittest.TestCase):
     def test_original_archive_digests_and_migration_chains(self):
         with tempfile.TemporaryDirectory() as tmp:
             restored = {}
-            for count in (14, 15):
+            for count in (14, 15, 16, 17):
                 with self.subTest(count=count):
                     path = Path(tmp) / f"operations-{count}.tar.gz"
                     sha = f"{count:040x}"

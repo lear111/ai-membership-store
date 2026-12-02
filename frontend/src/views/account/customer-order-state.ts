@@ -42,6 +42,8 @@ export function orderStatus(order: CustomerOrder) {
       if (payment === 'UNPAID') return '待付款'
       if (payment === 'PENDING_VERIFICATION') return '付款待核实'
       break
+    case 'EXPIRED':
+      return '已到期，待核对'
     case 'CANCELLED':
       if (payment === 'REFUND_PENDING') return '待退款'
       if (payment === 'REFUNDED') return '已退款'
@@ -69,7 +71,11 @@ export function paymentTimeLeft(
   now: number,
 ) {
   if (
-    !canCancel(order) ||
+    order.fulfillmentStatus !== 'NOT_STARTED' ||
+    order.cancelledAt ||
+    order.fulfilledAt ||
+    order.paidAt ||
+    order.paymentConfirmedAt ||
     order.paymentStatus !== 'UNPAID' ||
     order.amountFen <= 0
   )

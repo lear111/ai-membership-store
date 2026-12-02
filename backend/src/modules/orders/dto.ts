@@ -27,6 +27,7 @@ export const customerOrderSelect = {
   targetIdentifier: true,
   paymentStatus: true,
   fulfillmentStatus: true,
+  renewalDeadlineAt: true,
   createdAt: true,
   paidAt: true,
   paymentConfirmedAt: true,
@@ -57,8 +58,7 @@ type CustomerOrder = Prisma.OrderGetPayload<{
 }>
 type AdminOrder = Prisma.OrderGetPayload<{ select: typeof adminOrderSelect }>
 
-// A deadline is always derived from original creation, never from updatedAt.
-// Only ordinary unpaid/unstarted orders have a payable countdown.
+// New customer renewals carry their own deadline. Older orders use the original 24-hour contract.
 export function orderDeadline(
   order: Pick<
     CustomerOrder,
@@ -69,10 +69,12 @@ export function orderDeadline(
     | 'paidAt'
     | 'paymentConfirmedAt'
     | 'fulfilledAt'
-  >,
+  > & { renewalDeadlineAt?: Date | null },
   now = new Date(),
 ) {
-  const expiresAt = new Date(order.createdAt.getTime() + 24 * 60 * 60 * 1000)
+  const expiresAt =
+    order.renewalDeadlineAt ??
+    new Date(order.createdAt.getTime() + 24 * 60 * 60 * 1000)
   const payable =
     order.paymentStatus === 'UNPAID' &&
     order.fulfillmentStatus === 'NOT_STARTED' &&
@@ -110,7 +112,12 @@ function orderDto(order: CustomerOrder, now: Date) {
     contactEmailSnapshot: order.contactEmailSnapshot,
     targetIdentifier: order.targetIdentifier,
     paymentStatus: order.paymentStatus,
-    fulfillmentStatus: order.fulfillmentStatus,
+    fulfillmentStatus:
+      order.renewalDeadlineAt &&
+      now >= order.renewalDeadlineAt &&
+      !['CANCELLED', 'COMPLETED'].includes(order.fulfillmentStatus)
+        ? ('EXPIRED' as const)
+        : order.fulfillmentStatus,
     createdAt: order.createdAt,
     paidAt: order.paidAt,
     paymentConfirmedAt: order.paymentConfirmedAt,

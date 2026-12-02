@@ -29,7 +29,7 @@ const ineligible = () =>
 const ordinaryOrder = Prisma.sql`source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')`
 const customerRenewal = Prisma.sql`source = 'USER' AND kind = 'RENEWAL' AND subscriptionId IS NOT NULL`
 export const timeoutOrderWhere = Prisma.sql`hidden = FALSE
-  AND ((${ordinaryOrder}) OR (${customerRenewal}))
+  AND renewalDeadlineAt IS NULL AND ((${ordinaryOrder}) OR (${customerRenewal}))
   AND paymentStatus IN ('UNPAID','PENDING_VERIFICATION') AND fulfillmentStatus = 'NOT_STARTED'
   AND cancelledAt IS NULL AND paidAt IS NULL AND paymentConfirmedAt IS NULL AND fulfilledAt IS NULL
   AND createdAt <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)`

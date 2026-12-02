@@ -147,7 +147,16 @@ test('review constraints and immutable renewal purchase evidence', async (t) => 
         ])
           await rejected(
             db.order.create({
-              data: ordinary({ source, ...creator, ...extra }),
+              data: ordinary({
+                source,
+                ...creator,
+                ...extra,
+                // Exercise the creator guard independently of the deadline insert guard.
+                renewalDeadlineAt:
+                  source === 'USER' && extra.kind === 'RENEWAL'
+                    ? sub.expiresAt
+                    : null,
+              }),
             }),
             /Order_creator_check/,
           )

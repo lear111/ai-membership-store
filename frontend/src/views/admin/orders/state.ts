@@ -12,6 +12,7 @@ export const fulfillmentLabels = {
   PROCESSING: '履约处理中',
   COMPLETED: '已完成',
   FAILED: '失败',
+  EXPIRED: '已到期，待核对',
   CANCELLED: '已取消',
 }
 export const kindLabels = {
