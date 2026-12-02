@@ -100,7 +100,8 @@ test('renewal preview does not create an order, repricing requires confirmation,
 }) => {
   const f = await renewalFixture(db)
   await signIn(context, f.buyer.id)
-  await page.goto('/account/subscriptions')
+  await page.goto('/subscriptions')
+  await expect(page.getByRole('heading', { name: '我的订阅' })).toBeVisible()
   await page.getByRole('button', { name: '详情', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '订阅详情' })
   await dialog.getByRole('button', { name: '查看续费报价或订单' }).click()
