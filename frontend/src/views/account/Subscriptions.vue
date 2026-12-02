@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { useRouter } from 'vue-router'
 import { CalendarDays } from '@lucide/vue'
 import { ApiError } from '../../api/client'
 import { customerOrderLocation } from '../../api/customer-orders'
 import {
+  confirmRenewal,
+  previewRenewal,
+  type RenewalQuote,
   readCustomerSubscription,
   readCustomerSubscriptions,
   type CustomerSubscription,
@@ -61,6 +65,11 @@ function filter(value: (typeof filters)[number]) {
   void load(1)
 }
 
+const router = useRouter()
+const quote = shallowRef<RenewalQuote>()
+const renewalError = ref('')
+const renewalBusy = ref(false)
+let renewalKey = ''
 const detailId = ref('')
 const detail = shallowRef<CustomerSubscription>()
 const detailTimezone = ref('')
@@ -72,6 +81,9 @@ async function openDetail(id: string) {
   const current = ++detailSequence
   detailId.value = id
   detail.value = undefined
+  quote.value = undefined
+  renewalError.value = ''
+  renewalKey = ''
   detailLoading.value = true
   detailError.value = ''
   try {
@@ -87,6 +99,38 @@ async function openDetail(id: string) {
         : '无法读取订阅详情，请重试。'
   } finally {
     if (current === detailSequence) detailLoading.value = false
+  }
+}
+
+async function runRenewal(confirm: boolean) {
+  if (renewalBusy.value || !detail.value) return
+  const seq = detailSequence
+  const id = detail.value.id
+  const original = quote.value
+  if (confirm && !original) return
+  renewalBusy.value = true
+  renewalError.value = ''
+  try {
+    const result =
+      confirm && original
+        ? await confirmRenewal(original, renewalKey)
+        : await previewRenewal(id)
+    if (seq !== detailSequence) return
+    if (result.order) {
+      await router.push(customerOrderLocation(result.order.id))
+      return
+    }
+    if (!result.quote || result.quote.subscriptionId !== id)
+      throw new Error('无法确认续费报价')
+    quote.value = result.quote
+    renewalKey = crypto.randomUUID()
+    if (confirm) renewalError.value = '续费价格已变更，请核对新报价后再次确认。'
+  } catch (error) {
+    if (seq === detailSequence)
+      renewalError.value =
+        error instanceof Error ? error.message : '无法取得续费报价'
+  } finally {
+    renewalBusy.value = false
   }
 }
 
@@ -208,6 +252,35 @@ onBeforeUnmount(() => {
             <dd>{{ money(detail.renewalPriceFen) }}</dd>
           </div>
         </dl>
+        <section aria-label="续费">
+          <ElButton
+            v-if="!quote"
+            :loading="renewalBusy"
+            @click="runRenewal(false)"
+            >查看续费报价或订单</ElButton
+          >
+          <template v-else>
+            <p>
+              {{ quote.productName }}，到期
+              {{ businessDate(quote.expiresAt, detailTimezone) }}
+            </p>
+            <p>
+              续费 {{ quote.servicePeriodCount
+              }}{{
+                { DAY: '天', MONTH: '个月', YEAR: '年' }[
+                  quote.servicePeriodUnit
+                ]
+              }}，应付 {{ money(quote.amountFen) }}
+            </p>
+            <ElButton
+              type="primary"
+              :loading="renewalBusy"
+              @click="runRenewal(true)"
+              >确认续费</ElButton
+            >
+          </template>
+          <p v-if="renewalError" role="status">{{ renewalError }}</p>
+        </section>
         <h4>关联订单</h4>
         <RouterLink
           v-if="detail.sourceOrder"

@@ -802,7 +802,11 @@ try {
     console.info(
       run(
         process.execPath,
-        ['--test', 'test/integration/renewal-orders.test.ts'],
+        [
+          '--test',
+          'test/integration/renewal-orders.test.ts',
+          'test/integration/renewal-flow.test.ts',
+        ],
         env,
       ),
     )

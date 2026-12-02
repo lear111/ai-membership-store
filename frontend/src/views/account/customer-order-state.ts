@@ -47,7 +47,12 @@ export function orderStatus(order: CustomerOrder) {
     case 'CANCELLED':
       if (payment === 'REFUND_PENDING') return '待退款'
       if (payment === 'REFUNDED') return '已退款'
-      if (payment === 'UNPAID' || payment === 'NOT_REQUIRED') return '已取消'
+      if (payment === 'UNPAID' || payment === 'NOT_REQUIRED')
+        return order.renewalDeadlineAt &&
+          order.cancelledAt &&
+          Date.parse(order.cancelledAt) >= Date.parse(order.renewalDeadlineAt)
+          ? '续费已到期'
+          : '已取消'
   }
   return '状态待确认'
 }

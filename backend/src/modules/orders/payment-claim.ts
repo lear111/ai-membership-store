@@ -7,11 +7,13 @@ import { mutation } from '../subscriptions/idempotency.ts'
 import { customerOrderDto } from './dto.ts'
 import { buildOrderSnapshot, orderRevisionSelect } from './revisions.ts'
 
+import { payableOrderScope, withinPaymentDeadline } from './renewal-scope.ts'
+
 const payable = Prisma.sql`
-  source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')
+  ${payableOrderScope}
   AND amountFen > 0 AND paymentStatus = 'UNPAID' AND fulfillmentStatus = 'NOT_STARTED'
   AND paidAt IS NULL AND paymentConfirmedAt IS NULL AND fulfilledAt IS NULL AND cancelledAt IS NULL
-  AND createdAt > DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)
+  AND ${withinPaymentDeadline}
   AND NOT EXISTS (
     SELECT 1 FROM PaymentTransaction AS receipt WHERE receipt.orderId = \`Order\`.id
       AND receipt.kind = 'PAYMENT' AND (receipt.status <> 'FAILED' OR receipt.confirmedAt IS NOT NULL)

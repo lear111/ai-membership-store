@@ -44,6 +44,7 @@ export interface AdminOrder {
   cancellationReason: string | null
   expiresAt: string
   remainingSeconds: number
+  renewalDeadlineAt?: string
   internalNote: string | null
   customer: {
     id: string

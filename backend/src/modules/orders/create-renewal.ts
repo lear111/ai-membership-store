@@ -11,7 +11,7 @@ import { mutation } from '../subscriptions/idempotency.ts'
 import { id } from '../users/schemas.ts'
 import { cancelLockedOrder, cancellationSelect } from './cancel.ts'
 import { creationKey } from './create-schemas.ts'
-import { canonicalBillingTimezone } from './service-period.ts'
+import { nextRenewalEnd } from './service-period.ts'
 import { expireLockedRenewal } from './expire-renewal.ts'
 import { orderDeadline } from './dto.ts'
 import { insertWithOrderNumber } from './order-number.ts'
@@ -268,7 +268,13 @@ async function resolveRenewal(
   )
     throw incomplete()
   try {
-    canonicalBillingTimezone(billingTimezone ?? '')
+    nextRenewalEnd(
+      billingAnchorAt,
+      subscription.expiresAt,
+      billingTimezone ?? '',
+      servicePeriodUnitSnapshot,
+      servicePeriodCountSnapshot,
+    )
   } catch {
     throw incomplete()
   }

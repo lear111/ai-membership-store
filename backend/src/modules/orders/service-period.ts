@@ -49,6 +49,54 @@ export function periodEnd(
   return end
 }
 
+// Find the existing paid-through boundary on its original calendar so a
+// February clamp does not make later months permanently end on the 28th.
+export function nextRenewalEnd(
+  anchor: Date,
+  paidThrough: Date,
+  timezone: string,
+  unit: 'DAY' | 'MONTH' | 'YEAR',
+  count: number,
+) {
+  const zone = canonicalBillingTimezone(timezone)
+  const start = Temporal.Instant.from(anchor.toISOString()).toZonedDateTimeISO(
+    zone,
+  )
+  const end = Temporal.Instant.from(
+    paidThrough.toISOString(),
+  ).toZonedDateTimeISO(zone)
+  const elapsed =
+    unit === 'DAY'
+      ? (paidThrough.getTime() - anchor.getTime()) / 86_400_000
+      : unit === 'MONTH'
+        ? (end.year - start.year) * 12 + end.month - start.month
+        : end.year - start.year
+  if (
+    !Number.isSafeInteger(count) ||
+    count <= 0 ||
+    elapsed < 0 ||
+    elapsed % count !== 0
+  )
+    throw new RangeError(
+      'The paid-through date is outside the billing calendar',
+    )
+  if (
+    elapsed > 0 &&
+    periodEnd(anchor.toISOString(), zone, unit, elapsed).epochMilliseconds !==
+      paidThrough.getTime()
+  )
+    throw new RangeError(
+      'The paid-through date does not match the original billing anchor',
+    )
+  const next = new Date(
+    periodEnd(anchor.toISOString(), zone, unit, elapsed + count)
+      .epochMilliseconds,
+  )
+  if (next <= paidThrough || next.getUTCFullYear() > 9999)
+    throw new RangeError('Renewal end is outside the supported date range')
+  return next
+}
+
 const supported = new Set([
   ...Intl.supportedValuesOf('timeZone'),
   'UTC',

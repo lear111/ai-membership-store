@@ -9,7 +9,10 @@ import { money } from '../../stores/format'
 import { countdown } from './customer-order-state'
 
 const props = defineProps<{
-  order: Pick<CustomerOrder, 'id' | 'amountFen' | 'orderNo'>
+  order: Pick<
+    CustomerOrder,
+    'id' | 'amountFen' | 'orderNo' | 'renewalDeadlineAt'
+  >
   remaining: number
 }>()
 const emit = defineEmits<{ claim: [] }>()
@@ -64,7 +67,10 @@ onUnmounted(() => {
         <ElButton class="payment-claim" type="primary" @click="emit('claim')">
           我已付款
         </ElButton>
-        <p class="payment-expiry">
+        <p v-if="order.renewalDeadlineAt" class="payment-expiry">
+          请在续费截止前付款并申报。截止后请联系商家核对实际到账与履约情况。
+        </p>
+        <p v-else class="payment-expiry">
           订单创建满 24
           小时仍未核实，可能自动取消。已转账但订单取消时，请联系商家线下处理。
         </p>

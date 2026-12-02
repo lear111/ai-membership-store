@@ -49,6 +49,7 @@ const fulfillmentStatus = z.enum([
   'COMPLETED',
   'FAILED',
   'CANCELLED',
+  'EXPIRED',
 ])
 const integer = z.number().int().min(0).max(2147483647)
 const identifier = z.uuid().nullable()

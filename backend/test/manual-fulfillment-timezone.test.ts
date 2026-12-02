@@ -6,6 +6,7 @@ import { Temporal } from '@js-temporal/polyfill'
 import {
   resolveLocal,
   periodEnd,
+  nextRenewalEnd,
 } from '../src/modules/orders/service-period.ts'
 
 function utc(value: Temporal.Instant | Temporal.ZonedDateTime): string {
@@ -16,6 +17,43 @@ function utc(value: Temporal.Instant | Temporal.ZonedDateTime): string {
 
 const newYork = 'America/New_York'
 const lordHowe = 'Australia/Lord_Howe'
+
+test('renewal extends a paid-through boundary on the original calendar', () => {
+  const extend = (
+    anchor: string,
+    paidThrough: string,
+    unit: 'MONTH' | 'YEAR',
+    zone = 'UTC',
+  ) =>
+    nextRenewalEnd(
+      new Date(anchor),
+      new Date(paidThrough),
+      zone,
+      unit,
+      1,
+    ).toISOString()
+  assert.equal(
+    extend(
+      '2028-01-31T17:00:00Z',
+      '2028-02-29T17:00:00Z',
+      'MONTH',
+      'America/New_York',
+    ),
+    '2028-03-31T16:00:00.000Z',
+  )
+  assert.equal(
+    extend('2028-02-29T21:00:00Z', '2031-02-28T21:00:00Z', 'YEAR'),
+    '2032-02-29T21:00:00.000Z',
+  )
+  assert.equal(
+    extend('2028-04-15T12:00:00Z', '2028-04-15T12:00:00Z', 'MONTH'),
+    '2028-05-15T12:00:00.000Z',
+  )
+  assert.throws(
+    () => extend('2028-01-31T17:00:00Z', '2028-02-28T17:00:00Z', 'MONTH'),
+    /billing anchor/,
+  )
+})
 
 test('ESM named import works without installing or relying on globalThis.Temporal', () => {
   const child = spawnSync(

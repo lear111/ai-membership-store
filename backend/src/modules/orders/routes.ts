@@ -13,6 +13,12 @@ import { claimPayment } from './payment-schemas.ts'
 import { customerWechatPayment } from './payment-claim.ts'
 import { offlineRefundRoutes } from './refund-routes.ts'
 import { orderFulfillmentService } from './fulfill.ts'
+import { customerRenewalWhere } from './renewal-scope.ts'
+import {
+  fulfillRenewalOrder,
+  reconcileRenewal,
+  renewalResolutionService,
+} from './renewal-resolution.ts'
 import { fulfillOrder } from './fulfill-schemas.ts'
 import { cancelAdminOrder, cancelCustomerOrder } from './cancel-schemas.ts'
 import { editAdminOrder, editCustomerOrder } from './edit-schemas.ts'
@@ -61,18 +67,50 @@ export function adminOrderRoutes(database: PrismaClient) {
     )
   })
   const fulfill = orderFulfillmentService(database)
+  const renewal = renewalResolutionService(database)
   router.post('/orders/:id/fulfill', async (request, response) => {
     orderDetailQuery.parse(request.query)
+    const orderId = id.parse(request.params.id)
+    const linkedRenewal = await database.order.findFirst({
+      where: { id: orderId, ...customerRenewalWhere },
+      select: { id: true },
+    })
+    const actorId = response.locals.principal.user.id
+    const key = creationKey(request.get('Idempotency-Key'))
+    const requestId = response.locals.requestId
     response.json(
-      await fulfill(
-        id.parse(request.params.id),
-        fulfillOrder.parse(request.body),
-        response.locals.principal.user.id,
-        creationKey(request.get('Idempotency-Key')),
-        response.locals.requestId,
-      ),
+      linkedRenewal
+        ? await renewal(
+            orderId,
+            fulfillRenewalOrder.parse(request.body),
+            actorId,
+            key,
+            requestId,
+          )
+        : await fulfill(
+            orderId,
+            fulfillOrder.parse(request.body),
+            actorId,
+            key,
+            requestId,
+          ),
     )
   })
+  router.post(
+    '/orders/:id/renewal-reconciliation',
+    async (request, response) => {
+      orderDetailQuery.parse(request.query)
+      response.json(
+        await renewal(
+          id.parse(request.params.id),
+          reconcileRenewal.parse(request.body),
+          response.locals.principal.user.id,
+          creationKey(request.get('Idempotency-Key')),
+          response.locals.requestId,
+        ),
+      )
+    },
+  )
   router.post('/orders/:id/cancel', async (request, response) => {
     response.json(
       await cancel(

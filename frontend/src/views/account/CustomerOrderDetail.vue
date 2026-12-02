@@ -63,7 +63,9 @@ const remaining = computed(() =>
   order.value ? paymentTimeLeft(order.value, receivedAt.value, clock.value) : 0,
 )
 const payable = computed(
-  () => order.value?.kind !== 'RENEWAL' && remaining.value > 0,
+  () =>
+    (order.value?.kind !== 'RENEWAL' || !!order.value.renewalDeadlineAt) &&
+    remaining.value > 0,
 )
 const hasMerchantRemark = computed(() =>
   Boolean(props.guidance?.paymentInstructions.trim()),
@@ -413,14 +415,22 @@ onMounted(load)
       v-if="
         mode !== 'detail' ||
         (order &&
-          (canCancel(order) || (payable && snapshot?.schema.fields.length)))
+          (canCancel(order) ||
+            (payable &&
+              order.kind !== 'RENEWAL' &&
+              snapshot?.schema.fields.length)))
       "
       #footer
     >
       <div class="customer-order-actions">
         <template v-if="mode === 'detail'">
           <ElButton
-            v-if="order && payable && snapshot?.schema.fields.length"
+            v-if="
+              order &&
+              payable &&
+              order.kind !== 'RENEWAL' &&
+              snapshot?.schema.fields.length
+            "
             :disabled="busy"
             type="primary"
             @click="begin('edit')"
