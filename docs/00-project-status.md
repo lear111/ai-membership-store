@@ -15,6 +15,8 @@ The current main includes the customer order detail and product description link
 
 ## Current work priority
 
+**T28.1 — on-demand renewal orders and 24-hour payment expiry (approved scope, not implemented).** See the [T28.1 contract](39-renewal-order-creation-timeout.md) and D113–D116. Customer-confirmed creation/reuse and the existing timeout worker are the next feature scope. The current database creator CHECK rejects visible USER renewal orders; the incremental migration proposal must be reviewed before implementation proceeds. Price, period, eligibility, full payment/fulfillment and customer UI remain undecided/out of scope. No application change or deployment is implied.
+
 [T23.5-8 storefront launch polish](30-storefront-launch-preparation.md) is merged in PR #53. The public name API, shared branding and demonstration label are implemented.
 
 **T25 customer records and invitation registration are deployed to production.** [PR #54](https://github.com/lear111/ai-membership-store/pull/54) enables ADMIN to create a label-only customer record and lets the customer claim the original User ID through an invitation using their own email and password. Production Migration 15 makes `loginEmail` nullable, preserves the unique index, and permits nullable order contact snapshots. The release check verified rejection of an invalid invitation. See the [T25 contract](34-customer-claim-registration.md).
@@ -64,7 +66,7 @@ The repository uses Vue 3, TypeScript, Vite and Element Plus, with Node.js 24, E
 | Area | Boundary at this snapshot |
 | --- | --- |
 | Operating overview | The dashboard remains Mock. Real products, customers, settings, order centers and subscription reads must not be reverted to Mock. |
-| Renewals | Customer/order-based renewal and SYSTEM_RENEWAL execution are not implemented services. The model includes renewal structures, and legacy ADMIN direct subscription renewal remains a compatibility API; neither means the order-renewal flow is complete. See [lifecycle design](17-order-creation-and-lifecycle-design.md) and [Phase 2 contract](14-user-subscription-core.md). |
+| Renewals | Customer/order-based renewal and SYSTEM_RENEWAL execution are not implemented services. The model includes renewal structures, and legacy ADMIN direct subscription renewal remains a compatibility API; neither means the order-renewal flow is complete. See [lifecycle design](17-order-creation-and-lifecycle-design.md), [Phase 2 contract](14-user-subscription-core.md) and [T28.1 approved scope](39-renewal-order-creation-timeout.md). |
 | Payment providers | No provider checkout, payment webhook, automatic refund or money movement. The WeChat QR and customer claim support manual verification only. |
 | Customer payment/refund evidence | No proof upload or customer refund-request workflow. Customer order responses do not expose administrator payment/refund attempt evidence. |
 | Registration and email ownership | Ordinary and invitation registration are implemented. Email ownership remains unverified: invitation possession authorizes claiming the pre-created record but does not prove control of the mailbox. Duplicate-email behavior and the per-process connection-IP limiter retain their documented limits. |
