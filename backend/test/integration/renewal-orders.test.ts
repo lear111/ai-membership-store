@@ -6,7 +6,10 @@ import { createDatabase } from '../../src/db/client.ts'
 import { ApiError } from '../../src/http/errors.ts'
 import { Prisma } from '../../src/generated/prisma/client.ts'
 import { orderCancellationService } from '../../src/modules/orders/cancel.ts'
-import { renewalOrderCreationService } from '../../src/modules/orders/create-renewal.ts'
+import {
+  renewalOrderCreationService,
+  renewalQuoteService,
+} from '../../src/modules/orders/create-renewal.ts'
 import { orderSnapshotV1 } from '../../src/modules/orders/revisions.ts'
 import { orderTimeoutService } from '../../src/modules/orders/timeout.ts'
 import { subscriptionService } from '../../src/modules/subscriptions/service.ts'
@@ -14,7 +17,15 @@ import { renewalFixture } from './renewal-fixture.ts'
 import { activeCredentials, integrationEnvironment } from './support.ts'
 
 const db = createDatabase(integrationEnvironment().DATABASE_URL)
-const create = renewalOrderCreationService(db)
+function orderConfirmation(database: typeof db) {
+  const confirm = renewalOrderCreationService(database)
+  return async (...args: Parameters<typeof confirm>) => {
+    const result = await confirm(...args)
+    assert(result.order)
+    return { order: result.order }
+  }
+}
+const create = orderConfirmation(db)
 const sweep = orderTimeoutService(db)
 const cancel = orderCancellationService(db)
 const day = 86_400_000
@@ -30,7 +41,7 @@ const orders = (f: Fixture) =>
     orderBy: { id: 'asc' },
   })
 const confirm = (f: Fixture, key = randomUUID()) =>
-  create(f.buyer.id, f.subscription.id, key, f.terms)
+  create(f.buyer.id, f.subscription.id, key, f.terms.amountFen)
 const newFixture = () => renewalFixture(db)
 async function dbTime() {
   const [row] = await db.$queryRaw<
@@ -124,20 +135,20 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
   })
   assert.deepEqual(await orders(f), [])
   await assert.rejects(
-    create(other.buyer.id, f.subscription.id, randomUUID(), f.terms),
+    create(other.buyer.id, f.subscription.id, randomUUID(), f.terms.amountFen),
     hasCode('NOT_FOUND'),
   )
-  await assert.rejects(
-    confirm({ ...f, terms: { ...f.terms, productId: other.product.id } }),
-    hasCode('RENEWAL_PRODUCT_MISMATCH'),
-  )
-  await assert.rejects(confirm({ ...f, terms: { ...f.terms, amountFen: 0 } }))
   const disabled = await db.user.update({
     where: { id: other.buyer.id },
     data: { status: 'DISABLED' },
   })
   await assert.rejects(
-    create(disabled.id, other.subscription.id, randomUUID(), other.terms),
+    create(
+      disabled.id,
+      other.subscription.id,
+      randomUUID(),
+      other.terms.amountFen,
+    ),
     hasCode('ACCOUNT_NOT_ELIGIBLE'),
   )
   const key = randomUUID()
@@ -151,7 +162,7 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
   const [order] = await orders(f)
   assert(order.createdAt >= lower && order.createdAt <= upper)
   assert.equal(
-    Date.parse(response.order.expiresAt) - order.createdAt.getTime(),
+    Date.parse(response.order.expiresAt!) - order.createdAt.getTime(),
     day,
   )
   assert.equal(order.id, response.order.id)
@@ -203,7 +214,7 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
   )
   assert.deepEqual(await confirm(f, key), response)
   await assert.rejects(
-    create(f.buyer.id, second.id, key, f.terms),
+    create(f.buyer.id, second.id, key, f.terms.amountFen),
     hasCode('IDEMPOTENCY_CONFLICT'),
   )
   await assert.rejects(
@@ -231,6 +242,157 @@ test('different and identical keys race on the same subscription and leave one u
   assert.equal(
     await db.idempotencyRecord.count({ where: { actorUserId: f.buyer.id } }),
     4,
+  )
+})
+
+test('quotes are scoped to the owned subscription and preserve a confirmed order after repricing', async () => {
+  const f = await newFixture()
+  const other = await newFixture()
+  const preview = renewalQuoteService(db)
+  const confirmPrice = renewalOrderCreationService(db)
+  const { id: target, userId } = f.subscription
+  const sibling = await db.subscription.create({
+    data: {
+      userId,
+      productId: f.product.id,
+      sourceType: 'ADMIN',
+      productNameSnapshot: 'Sibling subscription',
+      productTypeSnapshot: 'SUBSCRIPTION',
+      termSnapshot: 'One year',
+      priceSnapshotFen: 700,
+      renewalPriceFen: 700,
+      servicePeriodUnitSnapshot: 'YEAR',
+      servicePeriodCountSnapshot: 1,
+      startedAt: f.subscription.startedAt,
+      expiresAt: f.subscription.expiresAt,
+    },
+  })
+  assert.equal((await preview(userId, sibling.id)).quote?.amountFen, 700)
+  await assert.rejects(preview(other.buyer.id, target), hasCode('NOT_FOUND'))
+  const shown = await preview(userId, target)
+  assert.deepEqual(shown.quote, {
+    subscriptionId: target,
+    productName: f.subscription.productNameSnapshot,
+    expiresAt: f.subscription.expiresAt.toISOString(),
+    amountFen: 1750,
+    termLabel: f.subscription.termSnapshot,
+    servicePeriodUnit: 'MONTH',
+    servicePeriodCount: 2,
+  })
+  const key = randomUUID()
+  let requesting!: () => void
+  const lockAttempt = new Promise<void>((resolve) => {
+    requesting = resolve
+  })
+  const instrumented = interceptTransactions(async (tx, action) => {
+    return action(
+      new Proxy(tx, {
+        get(target, property, receiver) {
+          if (property === '$queryRaw')
+            return (sql: TemplateStringsArray, ...values: unknown[]) => {
+              if (sql.join('').includes('SELECT id FROM Subscription'))
+                requesting()
+              return target.$queryRaw(sql, ...values)
+            }
+          return Reflect.get(target, property, receiver)
+        },
+      }),
+    )
+  })
+  let waiting!: ReturnType<typeof confirmPrice>
+  await db.$transaction(async (tx) => {
+    await tx.subscription.update({
+      where: { id: target },
+      data: { renewalPriceFen: 999 },
+    })
+    waiting = renewalOrderCreationService(instrumented)(
+      userId,
+      target,
+      key,
+      shown.quote!.amountFen,
+    )
+    await lockAttempt
+  })
+  const changed = await waiting
+  assert.equal(changed.quote?.amountFen, 999)
+  assert.deepEqual(await orders(f), [])
+  const newKey = randomUUID()
+  const saved = await confirmPrice(userId, target, newKey, 999)
+  assert.equal(saved.order?.amountFen, 999)
+  await db.subscription.update({
+    where: { id: target },
+    data: { renewalPriceFen: 123 },
+  })
+  assert.deepEqual(await confirmPrice(userId, target, key, 1750), changed)
+  await assert.rejects(
+    confirmPrice(userId, target, key, 999),
+    hasCode('IDEMPOTENCY_CONFLICT'),
+  )
+  assert.deepEqual(await confirmPrice(userId, target, newKey, 999), saved)
+  assert.deepEqual(await preview(userId, target), saved)
+  assert.deepEqual(await confirmPrice(userId, target, randomUUID(), 123), saved)
+  assert.equal((await orders(f)).length, 1)
+  assert.equal((await preview(userId, sibling.id)).quote?.amountFen, 700)
+  assert.equal(
+    await db.order.count({ where: { subscriptionId: sibling.id } }),
+    0,
+  )
+})
+
+test('preview of an expired order leaves its history intact and legacy periods are never guessed', async () => {
+  const f = await newFixture()
+  const old = await db.order.create({
+    data: f.orderData({
+      createdAt: new Date((await dbTime()).getTime() - 2 * day),
+    }),
+  })
+  const preview = renewalQuoteService(db)
+  assert.equal(
+    (await preview(f.buyer.id, f.subscription.id)).quote?.amountFen,
+    f.subscription.renewalPriceFen,
+  )
+  assert.deepEqual(await orders(f), [old])
+  await db.subscription.update({
+    where: { id: f.subscription.id },
+    data: { servicePeriodUnitSnapshot: null, servicePeriodCountSnapshot: null },
+  })
+  await assert.rejects(
+    preview(f.buyer.id, f.subscription.id),
+    hasCode('RENEWAL_PERIOD_UNAVAILABLE'),
+  )
+  await assert.rejects(confirm(f), hasCode('RENEWAL_PERIOD_UNAVAILABLE'))
+  assert.deepEqual(await orders(f), [old])
+})
+
+test('a confirmed zero quote creates and reuses a payment-free processing order', async () => {
+  const f = await newFixture()
+  const { id, userId } = f.subscription
+  const sub = await db.subscription.update({
+    where: { id },
+    data: { renewalPriceFen: 0 },
+  })
+  const confirmPrice = renewalOrderCreationService(db)
+  const changed = await confirmPrice(userId, id, randomUUID(), 1750)
+  assert.equal(changed.quote?.amountFen, 0)
+  assert.deepEqual(await orders(f), [])
+  const result = await confirmPrice(userId, id, randomUUID(), 0)
+  assert(result.order)
+  assert.equal(result.order.expiresAt, null)
+  assert.deepEqual(await confirmPrice(userId, id, randomUUID(), 1750), result)
+  const [order] = await orders(f)
+  assert.equal(order.paymentStatus, 'NOT_REQUIRED')
+  assert.equal(order.fulfillmentStatus, 'PROCESSING')
+  assert.equal(order.amountFen, 0)
+  assert.equal(order.renewalPriceSnapshotFen, 0)
+  assert.equal(order.paidAt, null)
+  assert.equal(order.paymentConfirmedAt, null)
+  assert.equal(
+    await db.paymentTransaction.count({ where: { orderId: order.id } }),
+    0,
+  )
+  assert.deepEqual(
+    await db.subscription.findUniqueOrThrow({ where: { id } }),
+    sub,
   )
 })
 
@@ -278,11 +440,11 @@ test('locking reads retry a real InnoDB deadlock under the shared Serializable t
   })
   await ready
   const [response] = await Promise.all([
-    renewalOrderCreationService(wrapped)(
+    orderConfirmation(wrapped)(
       f.buyer.id,
       f.subscription.id,
       randomUUID(),
-      f.terms,
+      f.terms.amountFen,
     ),
     contender,
   ])
@@ -297,7 +459,7 @@ test('locking reads retry a real InnoDB deadlock under the shared Serializable t
 })
 
 function atTime(time: Date) {
-  return renewalOrderCreationService(
+  return orderConfirmation(
     interceptTransactions(async (tx, action) => {
       await tx.$executeRaw`SET timestamp = ${time.getTime() / 1000}`
       try {
@@ -323,7 +485,7 @@ test('at the exact UTC deadline confirmation cancels the old pending order and c
     f.buyer.id,
     f.subscription.id,
     originalKey,
-    f.terms,
+    f.terms.amountFen,
   )
   const deadline = new Date(fixed.getTime() + day)
   assert.equal(first.order.createdAt, fixed.toISOString())
@@ -334,7 +496,7 @@ test('at the exact UTC deadline confirmation cancels the old pending order and c
       f.buyer.id,
       f.subscription.id,
       randomUUID(),
-      f.terms,
+      f.terms.amountFen,
     ),
     first,
   )
@@ -357,12 +519,12 @@ test('at the exact UTC deadline confirmation cancels the old pending order and c
     f.buyer.id,
     f.subscription.id,
     randomUUID(),
-    f.terms,
+    f.terms.amountFen,
   )
   assert.notEqual(replacement.order.id, pending.id)
   assert.equal(replacement.order.createdAt, deadline.toISOString())
   assert.equal(
-    Date.parse(replacement.order.expiresAt),
+    Date.parse(replacement.order.expiresAt!),
     deadline.getTime() + day,
   )
   const old = await db.order.findUniqueOrThrow({ where: { id: pending.id } })
@@ -472,7 +634,12 @@ test('paid renewal becomes reusable exactly at its database UTC confirmation tim
     (await paymentAdmin()).id,
   )
   await db.paymentTransaction.create({ data: receipt })
-  const args = [f.buyer.id, f.subscription.id, randomUUID(), f.terms] as const
+  const args = [
+    f.buyer.id,
+    f.subscription.id,
+    randomUUID(),
+    f.terms.amountFen,
+  ] as const
   const oneMillisecondBefore = new Date(receipt.confirmedAt.getTime() - 1)
   await assert.rejects(
     atTime(oneMillisecondBefore)(...args),
