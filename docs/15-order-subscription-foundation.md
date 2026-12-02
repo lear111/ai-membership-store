@@ -2,6 +2,8 @@
 
 This model-only stage prepares order → confirmed full offline payment → fulfillment → order-linked subscription. It adds no order/payment API, page, payment provider, calendar calculator, fulfillment handler or renewal worker. Existing Phase 2 subscription services remain compatibility runtime until separately integrated.
 
+> **Later T28.1 model extension (PR #62, merged, not deployed):** Migration 16 adds the visible USER/RENEWAL creator combination with explicit subscription and matching customer creator. The migration-ten source rules and verification records below are historical; the SYSTEM_RENEWAL final-state/immutability protections and permanent all-order source/deletion guards remain unchanged. See [T28.1](39-renewal-order-creation-timeout.md) for current internal creation and timeout behavior. Full renewal transactions remain unfinished.
+
 ## Final source decision (2026-11-18)
 
 The owner confirmed there are no real orders and retired OFFLINE_MANUAL. The final Prisma enum and deployed Order column contain exactly USER, ADMIN, SYSTEM_RENEWAL. Migration ten removes every retired-source CHECK exemption and both legacy-specific triggers. Earlier migration files remain immutable deployment history, not the final business contract.

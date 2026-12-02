@@ -4,11 +4,11 @@
 
 Start with the [project status index](00-project-status.md) for the current implemented features, remaining work and merged PRs. This file preserves milestone scope, decisions, acceptance criteria and historical validation results. A completed milestone's exclusions describe that delivery only and do not disable features added later. Recorded test results do not represent a new test run.
 
-The storefront has progressed through the merged T24 additions, including registration, ADMIN self-purchase, customer subscription reads, WeChat payment claims, storefront redesign and product covers. The operating overview remains Mock. Order-based renewal remains future work; the earlier ADMIN direct-renewal API is retained in compatibility mode. Production design is merged, but the currently deployed revision, applied migrations and server state were not inspected for this documentation update.
+The storefront includes T24 additions, T25 invitation registration and T26 long-text forms. The operating overview remains Mock. T28.1 internal order-based renewal creation and timeout are merged; full renewal transactions remain future work, and earlier ADMIN direct renewal stays in compatibility mode. The last documented production release is T27; live state was not inspected for this documentation update.
 
-## Current priority — T28.1 on-demand renewal order foundation
+## Current priority — next renewal business decision (pricing)
 
-Owner-approved scope: [T28.1 renewal order creation and timeout](39-renewal-order-creation-timeout.md), D113–D116. First review the current CHECK/Trigger/migration incompatibility and propose the minimum additive change; await approval before implementing the conflicting schema change. Then implement internal creation/reuse and the existing 24-hour timeout mechanism with isolated regression tests. Full renewal price/period/eligibility, payment/fulfillment, UI and production release await separate decisions. This is a design record, not implementation evidence.
+T28.1 is complete at the internal implementation boundary, merged in [PR #62](https://github.com/lear111/ai-membership-store/pull/62) (`34bb01927dd04ed07b40603af1832e513945638e`). See [T28.1 contract and evidence](39-renewal-order-creation-timeout.md), D113–D116. The next discussion concerns the authoritative renewal price and quote freezing; no pricing policy is selected by this status update. Period, eligibility, form handling, payment/refund/fulfillment and UI require separate decisions. Before production rollout, repair deployment-package/backup validation for 16 migrations and the generic early-schema upgrade fixture, then verify backup/restore, migration and runtime compatibility under separately approved release gates. No deployment follows merely from this merge.
 
 ## Historical release — T27 batch release of T25 and T26
 
