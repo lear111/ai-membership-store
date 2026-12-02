@@ -37,6 +37,9 @@ export function orderActions(
   const ordinary =
     ['USER', 'ADMIN'].includes(o.creator.source ?? '') &&
     ['INITIAL', 'ONE_TIME'].includes(o.kind)
+  const renewal =
+    o.kind === 'RENEWAL' && o.creator.source === 'USER' && !!o.renewalDeadlineAt
+  const managed = ordinary || renewal
   const deadline = now < Date.parse(o.expiresAt)
   const confirmed = payments.filter(
     (p) => p.status === 'CONFIRMED' || p.confirmedAt,
@@ -48,14 +51,14 @@ export function orderActions(
     !o.fulfilledAt &&
     confirmed.length === 0
   const unpaid =
-    ordinary &&
+    managed &&
     o.fulfillmentStatus === 'NOT_STARTED' &&
     ['UNPAID', 'PENDING_VERIFICATION'].includes(o.paymentStatus) &&
     noFacts &&
     o.amountFen > 0
   const receipt = confirmed[0]
   const paid =
-    ordinary &&
+    managed &&
     o.fulfillmentStatus === 'PROCESSING' &&
     o.paymentStatus === 'PAID' &&
     !!o.paidAt &&
@@ -69,7 +72,7 @@ export function orderActions(
     receipt.confirmedAt === o.paymentConfirmedAt &&
     Date.parse(o.paidAt) <= Date.parse(o.paymentConfirmedAt)
   const zero =
-    ordinary &&
+    managed &&
     o.amountFen === 0 &&
     o.paymentStatus === 'NOT_REQUIRED' &&
     o.fulfillmentStatus === 'PROCESSING' &&
@@ -77,7 +80,7 @@ export function orderActions(
     payments.length === 0 &&
     refunds.length === 0
   const refund =
-    ordinary &&
+    managed &&
     o.fulfillmentStatus === 'CANCELLED' &&
     o.paymentStatus === 'REFUND_PENDING' &&
     !!o.cancelledAt &&
@@ -94,18 +97,29 @@ export function orderActions(
     note: ['USER', 'ADMIN'].includes(o.creator.source ?? ''),
     edit:
       complete &&
+      ordinary &&
       unpaid &&
       deadline &&
       o.paymentStatus === 'UNPAID' &&
       !!o.formSchemaSnapshot,
     record: complete && unpaid && deadline,
-    cancel: complete && (unpaid || paid || zero),
+    cancel:
+      complete &&
+      (ordinary ||
+        (deadline && !payments.some((p) => p.status === 'PENDING'))) &&
+      (unpaid || paid || zero),
+    reconcile:
+      complete &&
+      renewal &&
+      !deadline &&
+      !['CANCELLED', 'COMPLETED'].includes(o.fulfillmentStatus),
     fulfill:
       complete &&
       !o.cancellationReason &&
       refunds.length === 0 &&
       !payments.some((p) => p.status === 'PENDING') &&
-      ((o.kind === 'ONE_TIME' && o.productTypeSnapshot === 'ONE_TIME') ||
+      ((renewal && deadline) ||
+        (o.kind === 'ONE_TIME' && o.productTypeSnapshot === 'ONE_TIME') ||
         (o.kind === 'INITIAL' &&
           o.productTypeSnapshot === 'SUBSCRIPTION' &&
           !!o.servicePeriodUnitSnapshot &&

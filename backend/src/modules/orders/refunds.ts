@@ -1,3 +1,4 @@
+import { paymentLifecycleScope, payableOrderScope } from './renewal-scope.ts'
 import type { Prisma, PrismaClient } from '../../generated/prisma/client.ts'
 import { ApiError } from '../../http/errors.ts'
 import { transaction } from '../../db/transaction.ts'
@@ -10,11 +11,6 @@ import type { RefundIntent } from './refund-schemas.ts'
 type Payment = Prisma.PaymentTransactionGetPayload<{
   select: typeof paymentSelect
 }>
-const ordinary = {
-  hidden: false,
-  source: { in: ['USER', 'ADMIN'] as ('USER' | 'ADMIN')[] },
-  kind: { in: ['INITIAL', 'ONE_TIME'] as ('INITIAL' | 'ONE_TIME')[] },
-}
 const orderSelect = {
   ...orderRevisionSelect,
   user: adminOrderSelect.user,
@@ -29,7 +25,7 @@ export function offlineRefundService(database: PrismaClient) {
       transaction(database, async (tx) => {
         if (
           !(await tx.order.findFirst({
-            where: { id: orderId, ...ordinary },
+            where: { id: orderId, ...paymentLifecycleScope },
             select: { id: true },
           }))
         )
@@ -71,7 +67,7 @@ export function offlineRefundService(database: PrismaClient) {
           const orderId = recording ? intent.id : locator!.orderId
           await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`
           const order = await tx.order.findFirst({
-            where: { id: orderId, ...ordinary },
+            where: { id: orderId, ...paymentLifecycleScope },
             select: orderSelect,
           })
           if (!order) throw notFound()
@@ -197,7 +193,7 @@ export function offlineRefundService(database: PrismaClient) {
           UPDATE \`Order\` SET paymentStatus = ${confirming ? 'REFUNDED' : 'REFUND_PENDING'},
             version = version + 1, updatedAt = UTC_TIMESTAMP(3)
           WHERE id = ${orderId} AND version = ${intent.input.expectedVersion}
-            AND hidden = FALSE AND source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')
+            AND hidden = FALSE AND ${payableOrderScope}
             AND amountFen > 0 AND paymentStatus = 'REFUND_PENDING' AND fulfillmentStatus = 'CANCELLED'
             AND paidAt IS NOT NULL AND paymentConfirmedAt IS NOT NULL AND cancelledAt IS NOT NULL AND fulfilledAt IS NULL
         `

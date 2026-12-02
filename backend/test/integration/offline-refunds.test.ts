@@ -322,7 +322,8 @@ test('four ADMIN refund routes require persisted active Sessions, correct role a
         env.APP_BASE_URL,
         'customer',
       ),
-    403,
+    404,
+    'NOT_FOUND',
   )
   await rejected(
     () =>
@@ -335,6 +336,7 @@ test('four ADMIN refund routes require persisted active Sessions, correct role a
         'customer',
       ),
     404,
+    'NOT_FOUND',
   )
 })
 

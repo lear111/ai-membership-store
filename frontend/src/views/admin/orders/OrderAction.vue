@@ -23,11 +23,13 @@ export type Action =
   | 'confirmRefund'
   | 'failRefund'
   | 'fulfill'
+  | 'reconcile'
 const props = defineProps<{
   order: AdminOrder
   action: Action
   evidence?: Evidence
   originalPayment?: Evidence
+  pendingPayments?: Evidence[]
 }>()
 const emit = defineEmits<{ close: []; saved: []; stale: [] }>()
 const titles = {
@@ -40,6 +42,7 @@ const titles = {
   confirmRefund: '确认退款到账',
   failRefund: '退款标记失败',
   fulfill: '确认履约完成',
+  reconcile: '核对到期续费',
 }
 const note = ref(
     props.action === 'note' ? (props.order.internalNote ?? '') : '',
@@ -48,6 +51,21 @@ const note = ref(
 const amount = ref((props.order.amountFen / 100).toFixed(2)),
   channel = ref<Evidence['channel']>('CASH')
 const timeZone = computed(() => settings.state.value.timezone)
+const outcome = ref<'COMPLETED' | 'NO_PAYMENT' | 'REFUND_PENDING'>(
+  props.order.paymentStatus === 'PAID' ? 'REFUND_PENDING' : 'NO_PAYMENT',
+)
+const reconcileReceipt = computed(
+  () =>
+    props.action === 'reconcile' &&
+    outcome.value === 'REFUND_PENDING' &&
+    !props.originalPayment,
+)
+const actualFulfillmentTime = computed(
+  () =>
+    (props.action === 'reconcile' && outcome.value === 'COMPLETED') ||
+    (props.action === 'fulfill' && !!props.order.renewalDeadlineAt),
+)
+const failedAttemptIds = ref<string[]>([])
 const isRecording = props.action === 'record' || props.action === 'refund'
 const occurred = ref(
     isRecording
@@ -57,6 +75,14 @@ const occurred = ref(
   selectedInstant = ref(''),
   reference = ref(''),
   acknowledged = ref(false)
+watch(outcome, () => {
+  acknowledged.value = false
+  occurred.value = ''
+  selectedInstant.value = ''
+})
+watch(outcome, () => {
+  failedAttemptIds.value = []
+})
 const timeOptions = computed(() => {
   try {
     return { choices: transactionTimeChoices(occurred.value, timeZone.value) }
@@ -74,6 +100,16 @@ const error = ref(''),
   busy = ref(false),
   uncertain = ref(false),
   request = new OrderRequest()
+function actualTime() {
+  const { choices, error } = timeOptions.value
+  if (error) throw new Error(error)
+  const choice =
+    choices.length === 1
+      ? choices[0]
+      : choices.find(({ utc }) => utc === selectedInstant.value)
+  if (!choice) throw new Error('请选择回拨时段的实际 UTC 偏移')
+  return choice.utc
+}
 async function save() {
   if (busy.value) return
   error.value = ''
@@ -85,7 +121,10 @@ async function save() {
       emit('saved')
       return
     }
-    if (isRecording && (!settings.state.loaded || settings.state.error))
+    if (
+      (isRecording || reconcileReceipt.value || actualFulfillmentTime.value) &&
+      (!settings.state.loaded || settings.state.error)
+    )
       throw new Error('请先成功读取系统时区设置后再登记交易')
     const a = props.action,
       o = props.order
@@ -115,21 +154,33 @@ async function save() {
       if (Number(body.amountFen) <= 0) throw new Error('付款金额必须大于零')
       body.channel =
         a === 'refund' ? props.originalPayment!.channel : channel.value
-      const { choices, error } = timeOptions.value
-      if (error) throw new Error(error)
-      const chosen =
-        choices.length === 1
-          ? choices[0]
-          : choices.find(({ utc }) => utc === selectedInstant.value)
-      if (!chosen) throw new Error('请选择回拨时段的实际 UTC 偏移')
-      body.occurredAt = chosen.utc
+      body.occurredAt = actualTime()
       if (reference.value.trim())
         body.externalReference = reference.value.trim()
       if (note.value.trim()) body.note = note.value.trim()
       path += a === 'record' ? '/payment-transactions' : '/refunds'
+    } else if (a === 'reconcile') {
+      if (!acknowledged.value || !reason.value.trim())
+        throw new Error('请核实实际交易和履约，并填写核对说明')
+      path += '/renewal-reconciliation'
+      body.outcome = outcome.value
+      body.reason = reason.value.trim()
+      if (actualFulfillmentTime.value) body.fulfilledAt = actualTime()
+      if (reconcileReceipt.value)
+        body.receipt = {
+          amountFen: parsePrice(amount.value),
+          channel: channel.value,
+          occurredAt: actualTime(),
+          ...(reference.value.trim()
+            ? { externalReference: reference.value.trim() }
+            : {}),
+        }
+      if (reconcileReceipt.value && failedAttemptIds.value.length)
+        body.failedAttemptIds = failedAttemptIds.value
     } else if (a === 'fulfill') {
       if (!acknowledged.value) throw new Error('请确认服务已实际履约完成')
       path += '/fulfill'
+      if (actualFulfillmentTime.value) body.fulfilledAt = actualTime()
       if (note.value.trim()) body.fulfillmentNote = note.value.trim()
     } else {
       if (!acknowledged.value)
@@ -184,15 +235,38 @@ async function save() {
         <p v-if="action === 'cancel'">
           取消订单不代表退款；已付款订单取消后需单独登记并确认线下退款。
         </p>
-        <template v-if="action === 'record' || action === 'refund'">
+        <ElFormItem v-if="action === 'reconcile'" label="核对结果">
+          <ElSelect v-model="outcome" aria-label="核对结果">
+            <ElOption
+              v-if="originalPayment || order.paymentStatus === 'NOT_REQUIRED'"
+              label="截止前已完成，补登记"
+              value="COMPLETED"
+            />
+            <ElOption
+              v-if="!originalPayment && order.paymentStatus !== 'PAID'"
+              label="未收款且未履约，关闭订单"
+              value="NO_PAYMENT"
+            />
+            <ElOption
+              v-if="order.amountFen > 0"
+              label="已全额到账但未履约，转待退款"
+              value="REFUND_PENDING"
+            />
+          </ElSelect>
+        </ElFormItem>
+        <template
+          v-if="isRecording || reconcileReceipt || actualFulfillmentTime"
+        >
           <p v-if="action === 'refund'" role="note">
             必须已在外部发起全额退款。此处只登记待确认记录，不代表退款成功。原路全额：{{
               money(originalPayment!.amountFen)
             }}
             · {{ channelLabels[originalPayment!.channel] }}
           </p>
-          <p v-else>仅登记实际付款证据；金额不符仍可登记，但不能确认收款。</p>
-          <template v-if="action === 'record'">
+          <p v-else-if="action === 'record'">
+            仅登记实际付款证据；金额不符仍可登记，但不能确认收款。
+          </p>
+          <template v-if="action === 'record' || reconcileReceipt">
             <ElFormItem label="实际付款金额（元）"
               ><ElInput
                 v-model="amount"
@@ -211,7 +285,12 @@ async function save() {
                   :label="label" /></ElSelect
             ></ElFormItem>
           </template>
-          <ElFormItem :label="'实际发生时间（' + timeZone + '）'"
+          <ElFormItem
+            :label="
+              (actualFulfillmentTime ? '实际履约时间（' : '实际发生时间（') +
+              timeZone +
+              '）'
+            "
             ><input
               v-model="occurred"
               aria-label="实际发生时间"
@@ -233,7 +312,7 @@ async function save() {
               </option>
             </select>
           </ElFormItem>
-          <ElFormItem label="外部交易参考号"
+          <ElFormItem v-if="!actualFulfillmentTime" label="外部交易参考号"
             ><ElInput
               v-model="reference"
               aria-label="外部交易参考号"
@@ -242,7 +321,23 @@ async function save() {
           /></ElFormItem>
         </template>
         <ElFormItem
-          v-if="['cancel', 'fail', 'failRefund'].includes(action)"
+          v-if="reconcileReceipt && pendingPayments?.length"
+          label="已核实与实收不符的待处理记录"
+        >
+          <ElCheckboxGroup v-model="failedAttemptIds">
+            <ElCheckbox
+              v-for="item in pendingPayments"
+              :key="item.id"
+              :value="item.id"
+            >
+              {{ money(item.amountFen) }} · {{ channelLabels[item.channel] }} ·
+              {{ transactionTimeInput(item.occurredAt, timeZone) }}
+              {{ item.externalReference || '' }}
+            </ElCheckbox>
+          </ElCheckboxGroup>
+        </ElFormItem>
+        <ElFormItem
+          v-if="['cancel', 'fail', 'failRefund', 'reconcile'].includes(action)"
           label="原因（必填）"
           ><ElInput
             v-model="reason"
@@ -267,18 +362,26 @@ async function save() {
         /></ElFormItem>
         <ElCheckbox
           v-if="
-            ['confirm', 'confirmRefund', 'refund', 'fulfill'].includes(action)
+            [
+              'confirm',
+              'confirmRefund',
+              'refund',
+              'fulfill',
+              'reconcile',
+            ].includes(action)
           "
           v-model="acknowledged"
           :disabled="busy || uncertain"
           >{{
-            action === 'confirm'
-              ? '已在外部核实实际全额收款'
-              : action === 'confirmRefund'
-                ? '已核实客户实际收到全额退款'
-                : action === 'refund'
-                  ? '已在外部发起原路全额退款'
-                  : '已确认服务实际履约完成'
+            action === 'reconcile'
+              ? '已核实实际收款和供应商履约结果'
+              : action === 'confirm'
+                ? '已在外部核实实际全额收款'
+                : action === 'confirmRefund'
+                  ? '已核实客户实际收到全额退款'
+                  : action === 'refund'
+                    ? '已在外部发起原路全额退款'
+                    : '已确认服务实际履约完成'
           }}</ElCheckbox
         >
       </ElForm>

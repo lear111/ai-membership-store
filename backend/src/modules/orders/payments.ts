@@ -1,3 +1,8 @@
+import {
+  paymentLifecycleScope,
+  payableOrderScope,
+  withinPaymentDeadline,
+} from './renewal-scope.ts'
 import type { Prisma, PrismaClient } from '../../generated/prisma/client.ts'
 import { ApiError } from '../../http/errors.ts'
 import { transaction } from '../../db/transaction.ts'
@@ -44,11 +49,6 @@ export function paymentDto(row: Payment) {
     updatedAt: row.updatedAt,
   }
 }
-const ordinary = {
-  hidden: false,
-  source: { in: ['USER', 'ADMIN'] as ('USER' | 'ADMIN')[] },
-  kind: { in: ['INITIAL', 'ONE_TIME'] as ('INITIAL' | 'ONE_TIME')[] },
-}
 const orderSelect = {
   ...orderRevisionSelect,
   user: adminOrderSelect.user,
@@ -63,7 +63,7 @@ export function offlinePaymentService(database: PrismaClient) {
       transaction(database, async (tx) => {
         if (
           !(await tx.order.findFirst({
-            where: { id: orderId, ...ordinary },
+            where: { id: orderId, ...paymentLifecycleScope },
             select: { id: true },
           }))
         )
@@ -108,7 +108,7 @@ export function offlinePaymentService(database: PrismaClient) {
           const orderId = recording ? intent.id : locator!.orderId
           await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`
           const order = await tx.order.findFirst({
-            where: { id: orderId, ...ordinary },
+            where: { id: orderId, ...paymentLifecycleScope },
             select: orderSelect,
           })
           if (!order) throw notFound()
@@ -133,7 +133,9 @@ export function offlinePaymentService(database: PrismaClient) {
             { now: Date }[]
           >`SELECT UTC_TIMESTAMP(3) AS now`
           const now = clock!.now,
-            deadline = order.createdAt.getTime() + 86400000
+            deadline =
+              order.renewalDeadlineAt?.getTime() ??
+              order.createdAt.getTime() + 86400000
           if (
             order.amountFen <= 0 ||
             !['UNPAID', 'PENDING_VERIFICATION'].includes(order.paymentStatus) ||
@@ -229,11 +231,11 @@ export function offlinePaymentService(database: PrismaClient) {
             paidAt = ${confirming ? occurredAt : null}, paymentConfirmedAt = ${confirming ? now : null},
             version = version + 1, updatedAt = UTC_TIMESTAMP(3)
           WHERE id = ${orderId} AND version = ${intent.input.expectedVersion}
-            AND hidden = FALSE AND source IN ('USER','ADMIN') AND kind IN ('INITIAL','ONE_TIME')
+            AND hidden = FALSE AND ${payableOrderScope}
             AND amountFen > 0 AND paymentStatus IN ('UNPAID','PENDING_VERIFICATION')
             AND fulfillmentStatus = 'NOT_STARTED' AND paidAt IS NULL AND paymentConfirmedAt IS NULL
             AND cancelledAt IS NULL AND fulfilledAt IS NULL
-            AND createdAt > DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 24 HOUR)
+            AND ${withinPaymentDeadline}
         `
           if (count !== 1) throw ineligible()
           const updated = await tx.order.findUniqueOrThrow({

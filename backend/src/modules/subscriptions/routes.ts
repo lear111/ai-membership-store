@@ -2,6 +2,11 @@ import { Router } from 'express'
 import { z } from 'zod'
 import type { PrismaClient } from '../../generated/prisma/client.ts'
 import { id } from '../users/schemas.ts'
+import { creationKey } from '../orders/create-schemas.ts'
+import {
+  renewalQuoteService,
+  renewalOrderCreationService,
+} from '../orders/create-renewal.ts'
 import * as schemas from './schemas.ts'
 import { subscriptionService } from './service.ts'
 import {
@@ -14,6 +19,39 @@ const emptyQuery = z.strictObject({})
 export function customerSubscriptionRoutes(database: PrismaClient) {
   const router = Router()
   const service = customerSubscriptionReadService(database)
+  const quote = renewalQuoteService(database)
+  const confirm = renewalOrderCreationService(database)
+  const confirmation = z.strictObject({
+    displayedAmountFen: z.number().int().min(0).max(2147483647),
+  })
+  router.get('/subscriptions/:id/renewal-quote', async (request, response) => {
+    emptyQuery.parse(request.query)
+    response
+      .set('Cache-Control', 'no-store')
+      .json(
+        await quote(
+          response.locals.principal.user.id,
+          id.parse(request.params.id),
+        ),
+      )
+  })
+  router.post(
+    '/subscriptions/:id/renewal-orders',
+    async (request, response) => {
+      emptyQuery.parse(request.query)
+      const { displayedAmountFen } = confirmation.parse(request.body)
+      response
+        .set('Cache-Control', 'no-store')
+        .json(
+          await confirm(
+            response.locals.principal.user.id,
+            id.parse(request.params.id),
+            creationKey(request.get('Idempotency-Key')),
+            displayedAmountFen,
+          ),
+        )
+    },
+  )
   router.get('/subscriptions', async (request, response) => {
     response.json(
       await service.list(

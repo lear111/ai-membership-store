@@ -6,6 +6,8 @@ import { buildOrderSnapshot, orderRevisionSelect } from './revisions.ts'
 import type { CancellationInput } from './cancel-schemas.ts'
 import { orderActorType, orderOperation, type OrderScope } from './actor.ts'
 
+import { customerRenewalSql, withinPaymentDeadline } from './renewal-scope.ts'
+
 export const cancellationSelect = {
   ...orderRevisionSelect,
   user: adminOrderSelect.user,
@@ -48,9 +50,15 @@ export async function cancelLockedOrder(
     order.source === 'USER' &&
     order.kind === 'RENEWAL' &&
     order.subscriptionId !== null
+  const managementRenewal =
+    actor.type === 'ADMIN' &&
+    actor.scope === 'management' &&
+    order.kind === 'RENEWAL' &&
+    order.source === 'USER' &&
+    !!order.renewalDeadlineAt
   if (
     order.hidden ||
-    (!ordinary && !systemRenewalTimeout) ||
+    (!ordinary && !systemRenewalTimeout && !managementRenewal) ||
     order.cancelledAt ||
     order.fulfilledAt
   )
@@ -67,6 +75,15 @@ export async function cancelLockedOrder(
   const confirmed = payments.filter(
     (p) => p.status === 'CONFIRMED' || p.confirmedAt !== null,
   )
+  if (
+    managementRenewal &&
+    payments.some((payment) => payment.status === 'PENDING')
+  )
+    throw new ApiError(
+      409,
+      'OTHER_PENDING_PAYMENTS',
+      '请先核实已有的待处理付款',
+    )
   const noPaidFacts =
     !order.paidAt && !order.paymentConfirmedAt && confirmed.length === 0
   const unpaid =
@@ -109,7 +126,7 @@ export async function cancelLockedOrder(
       AND ${
         actor.type === 'SYSTEM'
           ? timeoutOrderWhere
-          : Prisma.sql`hidden = FALSE AND (${ordinaryOrder}) AND cancelledAt IS NULL AND fulfilledAt IS NULL`
+          : Prisma.sql`hidden = FALSE AND (${managementRenewal ? Prisma.sql`${customerRenewalSql} AND ${withinPaymentDeadline}` : ordinaryOrder}) AND cancelledAt IS NULL AND fulfilledAt IS NULL`
       }
   `
   if (changed !== 1) throw ineligible()

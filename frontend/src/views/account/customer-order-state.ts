@@ -47,7 +47,12 @@ export function orderStatus(order: CustomerOrder) {
     case 'CANCELLED':
       if (payment === 'REFUND_PENDING') return '待退款'
       if (payment === 'REFUNDED') return '已退款'
-      if (payment === 'UNPAID' || payment === 'NOT_REQUIRED') return '已取消'
+      if (payment === 'UNPAID' || payment === 'NOT_REQUIRED')
+        return order.renewalDeadlineAt &&
+          order.cancelledAt &&
+          Date.parse(order.cancelledAt) >= Date.parse(order.renewalDeadlineAt)
+          ? '续费已到期'
+          : '已取消'
   }
   return '状态待确认'
 }
@@ -83,6 +88,30 @@ export function paymentTimeLeft(
   return Math.max(
     0,
     order.remainingSeconds - Math.floor(Math.max(0, now - receivedAt) / 1000),
+  )
+}
+
+export function renewalReachedDeadline(
+  order: CustomerOrder,
+  receivedAt: number,
+  clock: number,
+) {
+  return (
+    !!order.renewalDeadlineAt &&
+    !!order.renewalClockAt &&
+    !['EXPIRED', 'COMPLETED', 'CANCELLED'].includes(order.fulfillmentStatus) &&
+    Date.parse(order.renewalClockAt) + Math.max(0, clock - receivedAt) >=
+      Date.parse(order.renewalDeadlineAt)
+  )
+}
+
+export function canRepurchaseAfterRenewal(order: CustomerOrder) {
+  return (
+    order.fulfillmentStatus === 'CANCELLED' &&
+    !!order.renewalDeadlineAt &&
+    !!order.cancelledAt &&
+    Date.parse(order.cancelledAt) >= Date.parse(order.renewalDeadlineAt) &&
+    ['UNPAID', 'NOT_REQUIRED', 'REFUNDED'].includes(order.paymentStatus)
   )
 }
 

@@ -93,6 +93,9 @@ export function orderDeadline(
 function orderDto(order: CustomerOrder, now: Date) {
   return {
     ...orderDeadline(order, now),
+    ...(order.renewalDeadlineAt
+      ? { renewalDeadlineAt: order.renewalDeadlineAt, renewalClockAt: now }
+      : {}),
     version: order.version,
     id: order.id,
     orderNo: order.orderNo,

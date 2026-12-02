@@ -1,6 +1,7 @@
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { createDatabase } from '../backend/src/db/client.ts'
+import { renewalFixture } from '../backend/test/integration/renewal-fixture.ts'
 import {
   COOKIE_NAME,
   newToken,
@@ -45,6 +46,95 @@ async function customer() {
     },
   })
 }
+
+test('admin can close an expired zero renewal through the order dialog', async ({
+  page,
+  context,
+}) => {
+  const f = await renewalFixture(db, new Date(Date.now() - 60_000))
+  const admin = await db.user.findFirstOrThrow({ where: { role: 'ADMIN' } })
+  await signIn(context, admin.id)
+  const order = await db.order.create({
+    data: f.orderData({
+      orderNo: '812349765',
+      createdAt: new Date(Date.now() - 3_600_000),
+      amountFen: 0,
+      paymentStatus: 'NOT_REQUIRED',
+      fulfillmentStatus: 'PROCESSING',
+    }),
+  })
+  await page.goto('/admin/orders')
+  await page.getByRole('textbox', { name: '搜索订单' }).fill(order.orderNo)
+  await page.getByRole('button', { name: '查询订单' }).click()
+  await page
+    .getByRole('row')
+    .filter({ hasText: /812\s?349\s?765/ })
+    .getByRole('button', { name: '查看详情' })
+    .click()
+  const detail = page.getByRole('dialog', { name: '订单详情' })
+  await expect(detail).toContainText('已到期，待核对')
+  await detail.getByRole('button', { name: '核对到期续费' }).click()
+  const resolution = page.getByRole('dialog', { name: '核对到期续费' })
+  await resolution
+    .getByRole('textbox', { name: '原因（必填）' })
+    .fill('实际未完成的免付款续费')
+  await resolution
+    .getByText('已核实实际收款和供应商履约结果', { exact: true })
+    .click()
+  await resolution.getByRole('button', { name: '确认提交' }).click()
+  await expect
+    .poll(
+      async () =>
+        (await db.order.findUniqueOrThrow({ where: { id: order.id } }))
+          .fulfillmentStatus,
+    )
+    .toBe('CANCELLED')
+  expect(
+    await db.paymentTransaction.count({ where: { orderId: order.id } }),
+  ).toBe(0)
+})
+
+test('renewal preview does not create an order, repricing requires confirmation, and WeChat claim opens the order', async ({
+  page,
+  context,
+}) => {
+  const f = await renewalFixture(db)
+  await signIn(context, f.buyer.id)
+  await page.goto('/subscriptions')
+  await expect(page.getByRole('heading', { name: '我的订阅' })).toBeVisible()
+  await page.getByRole('button', { name: '详情', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '订阅详情' })
+  await dialog.getByRole('button', { name: '查看续费报价或订单' }).click()
+  await expect(dialog).toContainText('17.50')
+  const count = () =>
+    db.order.count({ where: { subscriptionId: f.subscription.id } })
+  expect(await count()).toBe(0)
+  await db.subscription.update({
+    where: { id: f.subscription.id },
+    data: { renewalPriceFen: 999 },
+  })
+  await dialog.getByRole('button', { name: '确认续费' }).click()
+  await expect(dialog).toContainText('续费价格已变更')
+  await expect(dialog).toContainText('9.99')
+  expect(await count()).toBe(0)
+  await dialog.getByRole('button', { name: '确认续费' }).click()
+  await expect(page).toHaveURL(/account\/orders\?orderId=/)
+  await page.getByRole('button', { name: '我已付款' }).click()
+  const claim = page.getByRole('dialog', { name: '确认付款核实' })
+  await expect(claim).toContainText('付款')
+  await claim.getByRole('button', { name: '提交付款核实' }).click()
+  await expect
+    .poll(
+      async () =>
+        (
+          await db.order.findFirstOrThrow({
+            where: { subscriptionId: f.subscription.id },
+          })
+        ).paymentStatus,
+    )
+    .toBe('PENDING_VERIFICATION')
+  expect(await count()).toBe(1)
+})
 
 test('the customer sees the fulfilled subscription and can open its own source order', async ({
   page,
@@ -192,4 +282,40 @@ test('list loading, failure and retry use the own-subscription API', async ({
   await expect(
     page.getByText('暂无符合条件的订阅', { exact: true }),
   ).toBeVisible()
+})
+
+test('open pending renewal refreshes once at the database deadline and waits for reconciliation', async ({
+  page,
+  context,
+}) => {
+  const f = await renewalFixture(db)
+  const order = await db.order.create({
+    data: f.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
+  })
+  await signIn(context, f.buyer.id)
+  let reads = 0
+  await page.route('**/api/v1/customer/orders/' + order.id, async (route) => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    reads++
+    const deadline = Date.parse(payload.order.renewalDeadlineAt)
+    payload.order.renewalClockAt = new Date(
+      deadline + (reads === 1 ? -5000 : 0),
+    ).toISOString()
+    if (reads > 1) payload.order.fulfillmentStatus = 'EXPIRED'
+    await route.fulfill({ response, json: payload })
+  })
+  await page.clock.install()
+  await page.goto('/account/orders?orderId=' + order.id)
+  const dialog = page.getByRole('dialog', { name: '订单详情' })
+  await expect(dialog).toContainText('到达续费截止后，未完成订单转入待核对')
+  await expect(dialog).not.toContainText('创建满 24 小时')
+  await page.clock.runFor(6000)
+  await expect(dialog).toContainText('已到期，待核对')
+  await expect.poll(() => reads).toBe(2)
+  await page.clock.runFor(3000)
+  expect(reads).toBe(2)
+  await expect(
+    dialog.getByRole('link', { name: '前往商城重新购买' }),
+  ).toHaveCount(0)
 })

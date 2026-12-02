@@ -11,7 +11,7 @@ import { mutation } from '../subscriptions/idempotency.ts'
 import { id } from '../users/schemas.ts'
 import { cancelLockedOrder, cancellationSelect } from './cancel.ts'
 import { creationKey } from './create-schemas.ts'
-import { canonicalBillingTimezone } from './service-period.ts'
+import { nextRenewalEnd } from './service-period.ts'
 import { expireLockedRenewal } from './expire-renewal.ts'
 import { orderDeadline } from './dto.ts'
 import { insertWithOrderNumber } from './order-number.ts'
@@ -215,6 +215,32 @@ async function resolveRenewal(
       })
   }
 
+  if (expectedAmountFen === null && !current[0]) {
+    const [{ now }] = await tx.$queryRaw<
+      { now: Date }[]
+    >`SELECT UTC_TIMESTAMP(3) AS now`
+    if (subscription.expiresAt <= now) {
+      const termination =
+        subscription.status === 'TERMINATED'
+          ? await tx.subscriptionEvent.findFirst({
+              where: {
+                subscriptionId: targetId,
+                eventType: { in: ['TERMINATED', 'AUTO_TERMINATED'] },
+              },
+              orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            })
+          : null
+      if (
+        subscription.status === 'ACTIVE' ||
+        termination?.eventType === 'AUTO_TERMINATED'
+      )
+        throw new ApiError(
+          409,
+          'RENEWAL_SUBSCRIPTION_EXPIRED',
+          '订阅已到期，仍需服务可重新购买',
+        )
+    }
+  }
   // Archive prevents a new order, including replacements. Existing orders retain their history.
   if (product.archivedAt !== null)
     throw new ApiError(409, 'PRODUCT_ARCHIVED', '归档商品不能创建续费订单')
@@ -268,7 +294,13 @@ async function resolveRenewal(
   )
     throw incomplete()
   try {
-    canonicalBillingTimezone(billingTimezone ?? '')
+    nextRenewalEnd(
+      billingAnchorAt,
+      subscription.expiresAt,
+      billingTimezone ?? '',
+      servicePeriodUnitSnapshot,
+      servicePeriodCountSnapshot,
+    )
   } catch {
     throw incomplete()
   }

@@ -26,12 +26,35 @@ import {
 } from './state'
 import { settings } from '../../../stores/settings'
 import { money } from '../../../stores/format'
+import { loadSubscription, type Subscription } from '../../../api/subscriptions'
 const props = defineProps<{ id: string }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
 const order = ref<OrderDetail>(),
   error = ref(''),
   loading = ref(false),
   message = ref('')
+const currentSubscription = ref<Subscription>()
+const subscriptionIssue = ref('')
+const subscriptionLoading = ref(false)
+async function readCurrentSubscription() {
+  const linked = order.value?.linkedSubscription
+  if (!linked || subscriptionLoading.value) return
+  subscriptionLoading.value = true
+  subscriptionIssue.value = ''
+  try {
+    currentSubscription.value = await loadSubscription(linked.id)
+  } catch {
+    subscriptionIssue.value = '暂时无法读取订阅当前服务资料。'
+  } finally {
+    subscriptionLoading.value = false
+  }
+}
+const currentSchema = computed(() => {
+  const form = productFormSchema.safeParse(
+    currentSubscription.value?.formSchemaSnapshot,
+  )
+  return form.success ? form.data : null
+})
 const payments = ref<Evidence[]>([]),
   refunds = ref<Evidence[]>([]),
   events = ref<OrderEvent[]>([])
@@ -125,11 +148,14 @@ async function load() {
   loading.value = true
   error.value = ''
   verified.value = false
+  currentSubscription.value = undefined
+  subscriptionIssue.value = ''
   try {
     const detail = await readOrder(props.id)
     const ordinary =
       ['USER', 'ADMIN'].includes(detail.order.creator.source ?? '') &&
-      ['INITIAL', 'ONE_TIME'].includes(detail.order.kind)
+      (['INITIAL', 'ONE_TIME'].includes(detail.order.kind) ||
+        (detail.order.kind === 'RENEWAL' && !!detail.order.renewalDeadlineAt))
     const empty = { items: [] as Evidence[], total: 0 }
     const [p, r, e] = await Promise.all([
       ordinary ? readEvidence(props.id, 'payments', paymentPage.value) : empty,
@@ -286,7 +312,7 @@ onMounted(load)
           </dl>
         </section>
       </div>
-      <section class="panel">
+      <section v-if="!order.renewalDeadlineAt" class="panel">
         <h3>冻结服务信息</h3>
         <ElForm v-if="schema" label-position="top"
           ><ProductFormInputs
@@ -318,6 +344,24 @@ onMounted(load)
           </dd>
         </dl>
         <p v-else>无关联订阅</p>
+        <template v-if="order.renewalDeadlineAt && order.linkedSubscription">
+          <ElButton
+            :loading="subscriptionLoading"
+            @click="readCurrentSubscription"
+            >读取当前服务资料</ElButton
+          >
+          <p v-if="subscriptionIssue" role="alert">{{ subscriptionIssue }}</p>
+          <ElForm
+            v-if="currentSubscription && currentSchema"
+            label-position="top"
+          >
+            <ProductFormInputs
+              :schema="currentSchema"
+              :model-value="currentSubscription.formData"
+              disabled
+            />
+          </ElForm>
+        </template>
       </section>
       <section class="panel">
         <h3>内部备注（仅管理员）</h3>
@@ -327,6 +371,12 @@ onMounted(load)
         >
       </section>
       <div class="order-actions" aria-label="订单操作">
+        <ElButton
+          v-if="actions?.reconcile"
+          :disabled="loading"
+          @click="open('reconcile')"
+          >核对到期续费</ElButton
+        >
         <ElButton
           v-if="actions?.edit && schema"
           :disabled="loading"
@@ -346,7 +396,7 @@ onMounted(load)
           >取消订单</ElButton
         >
         <ElButton
-          v-if="actions?.fulfill && schema"
+          v-if="actions?.fulfill && (schema || order.kind === 'RENEWAL')"
           type="primary"
           :disabled="loading"
           @click="open('fulfill')"
@@ -371,7 +421,8 @@ onMounted(load)
             !actions?.record &&
             !actions?.cancel &&
             !actions?.fulfill &&
-            !actions?.refund
+            !actions?.refund &&
+            !actions?.reconcile
           "
           class="muted"
         >
@@ -521,6 +572,9 @@ onMounted(load)
     :action="action"
     :evidence="target"
     :original-payment="confirmed"
+    :pending-payments="
+      (verified ? allPayments : payments).filter((p) => p.status === 'PENDING')
+    "
     @close="action = undefined"
     @saved="changed"
     @stale="stale"
