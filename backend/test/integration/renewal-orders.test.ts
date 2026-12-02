@@ -7,10 +7,11 @@ import { ApiError } from '../../src/http/errors.ts'
 import { Prisma } from '../../src/generated/prisma/client.ts'
 import { orderCancellationService } from '../../src/modules/orders/cancel.ts'
 import { renewalOrderCreationService } from '../../src/modules/orders/create-renewal.ts'
+import { orderSnapshotV1 } from '../../src/modules/orders/revisions.ts'
 import { orderTimeoutService } from '../../src/modules/orders/timeout.ts'
 import { subscriptionService } from '../../src/modules/subscriptions/service.ts'
 import { renewalFixture } from './renewal-fixture.ts'
-import { integrationEnvironment } from './support.ts'
+import { activeCredentials, integrationEnvironment } from './support.ts'
 
 const db = createDatabase(integrationEnvironment().DATABASE_URL)
 const create = renewalOrderCreationService(db)
@@ -140,6 +141,10 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
     hasCode('ACCOUNT_NOT_ELIGIBLE'),
   )
   const key = randomUUID()
+  await db.product.update({
+    where: { id: f.product.id },
+    data: { priceFen: 3100 },
+  })
   const lower = await dbTime()
   const response = await confirm(f, key)
   const upper = await dbTime()
@@ -158,6 +163,8 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
   assert.equal(order.hidden, false)
   assert.equal(order.createdByUserId, f.buyer.id)
   assert.equal(order.amountFen, f.terms.amountFen)
+  assert.equal(order.priceSnapshotFen, f.subscription.priceSnapshotFen)
+  assert.equal(order.renewalPriceSnapshotFen, f.terms.amountFen)
   assert.equal(order.servicePeriodCountSnapshot, f.terms.servicePeriodCount)
   assert.equal(order.paymentStatus, 'UNPAID')
   assert.equal(order.fulfillmentStatus, 'NOT_STARTED')
@@ -166,10 +173,12 @@ test('explicit subscription and trusted terms create a frozen, atomic V1 without
   const [revision] = await db.orderRevision.findMany({
     where: { orderId: order.id },
   })
-  const history = revision.snapshotJson as { order: { subscriptionId: string } }
+  const history = orderSnapshotV1.parse(revision.snapshotJson)
   assert.equal(revision.version, 1)
   assert.equal(revision.actorUserId, f.buyer.id)
   assert.equal(history.order.subscriptionId, f.subscription.id)
+  assert.equal(history.order.priceSnapshotFen, f.subscription.priceSnapshotFen)
+  assert.equal(history.order.renewalPriceSnapshotFen, f.terms.amountFen)
   assert.equal(
     await db.orderEvent.count({
       where: { orderId: order.id, eventType: 'ORDER_CREATED' },
@@ -389,6 +398,107 @@ test('at the exact UTC deadline confirmation cancels the old pending order and c
   )
 })
 
+test('unlisted products can renew, while archive prevents creation and replacement', async () => {
+  const f = await newFixture()
+  assert.equal(f.product.listed, false)
+  assert.equal(f.product.archivedAt, null)
+  const key = randomUUID()
+  const first = await confirm(f, key)
+  const archived = await newFixture()
+  for (const product of [f.product, archived.product]) {
+    await db.product.update({
+      where: { id: product.id },
+      data: { archivedAt: await dbTime() },
+    })
+  }
+  await assert.rejects(confirm(archived), hasCode('PRODUCT_ARCHIVED'))
+  assert.deepEqual(await orders(archived), [])
+  assert.deepEqual(await confirm(f, key), first)
+  assert.deepEqual(await confirm(f), first)
+  await db.order.update({
+    where: { id: first.order.id },
+    data: {
+      fulfillmentStatus: 'CANCELLED',
+      cancelledAt: await dbTime(),
+      version: { increment: 1 },
+    },
+  })
+  await assert.rejects(confirm(f), hasCode('PRODUCT_ARCHIVED'))
+  assert.equal((await orders(f)).length, 1)
+})
+
+async function paymentAdmin() {
+  return db.user.create({
+    data: {
+      ...(await activeCredentials()),
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      loginEmail: randomUUID() + '@example.test',
+    },
+  })
+}
+
+async function paidRenewal(f: Fixture, past: Date, adminId: string) {
+  const paid = await db.order.create({
+    data: f.orderData({
+      createdAt: past,
+      paymentStatus: 'PAID',
+      fulfillmentStatus: 'PROCESSING',
+      paidAt: past,
+      paymentConfirmedAt: new Date(past.getTime() + 1000),
+    }),
+  })
+  const receipt = {
+    orderId: paid.id,
+    kind: 'PAYMENT',
+    status: 'CONFIRMED',
+    channel: 'CASH',
+    amountFen: paid.amountFen,
+    occurredAt: paid.paidAt!,
+    confirmedAt: paid.paymentConfirmedAt!,
+    createdByAdminId: adminId,
+    confirmedByAdminId: adminId,
+  } satisfies Prisma.PaymentTransactionUncheckedCreateInput
+  return { paid, receipt }
+}
+
+test('inconsistent payment evidence blocks reuse and replacement of paid renewals', async (t) => {
+  const past = new Date((await dbTime()).getTime() - 2 * day)
+  const admin = await paymentAdmin()
+  const cases: Record<
+    string,
+    Partial<Prisma.PaymentTransactionUncheckedCreateInput>[]
+  > = {
+    missing: [],
+    amount: [{ amountFen: 1 }],
+    occurrence: [{ occurredAt: new Date(past.getTime() - 1) }],
+    confirmation: [{ confirmedAt: new Date(past.getTime() + 1001) }],
+    duplicate: [{}, {}],
+    pending: [
+      {},
+      { status: 'PENDING', confirmedAt: null, confirmedByAdminId: null },
+    ],
+    refund: [{}, { kind: 'REFUND' }],
+  }
+  for (const [name, overrides] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const f = await newFixture()
+      const { paid, receipt } = await paidRenewal(f, past, admin.id)
+      for (const extra of overrides) {
+        await db.paymentTransaction.create({ data: { ...receipt, ...extra } })
+      }
+      await assert.rejects(confirm(f), hasCode('RENEWAL_ORDER_CONFLICT'))
+      assert.deepEqual(await orders(f), [paid])
+      assert.equal(
+        await db.idempotencyRecord.count({
+          where: { actorUserId: f.buyer.id },
+        }),
+        0,
+      )
+    })
+  }
+})
+
 test('unexpired pending and older confirmed paid renewals are reused, and a refund blocks creation', async () => {
   const now = await dbTime()
   const f = await newFixture(),
@@ -398,15 +508,12 @@ test('unexpired pending and older confirmed paid renewals are reused, and a refu
     data: f.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
   })
   const past = new Date(now.getTime() - 2 * day)
-  const paid = await db.order.create({
-    data: g.orderData({
-      createdAt: past,
-      paymentStatus: 'PAID',
-      fulfillmentStatus: 'PROCESSING',
-      paidAt: past,
-      paymentConfirmedAt: past,
-    }),
-  })
+  const { paid, receipt } = await paidRenewal(
+    g,
+    past,
+    (await paymentAdmin()).id,
+  )
+  await db.paymentTransaction.create({ data: receipt })
   const refund = await db.order.create({
     data: h.orderData({
       createdAt: past,

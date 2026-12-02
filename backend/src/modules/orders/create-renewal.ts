@@ -7,6 +7,7 @@ import { cancelLockedOrder, cancellationSelect } from './cancel.ts'
 import { creationKey } from './create-schemas.ts'
 import { orderDeadline } from './dto.ts'
 import { insertWithOrderNumber } from './order-number.ts'
+import { hasConfirmedFullPayment, lockedPaymentFacts } from './payment-facts.ts'
 import { buildOrderSnapshot, orderRevisionSelect } from './revisions.ts'
 
 const renewalTerms = z.strictObject({
@@ -68,15 +69,18 @@ export function renewalOrderCreationService(database: PrismaClient) {
             productNameSnapshot: true,
             productDescriptionSnapshot: true,
             productTypeSnapshot: true,
+            priceSnapshotFen: true,
           },
         })
-        const products = await tx.$queryRaw<{ type: string }[]>`
-          SELECT type FROM Product WHERE id = ${subscription.productId} FOR SHARE
+        const [product] = await tx.$queryRaw<
+          { type: string; archivedAt: Date | null }[]
+        >`
+          SELECT type, archivedAt FROM Product WHERE id = ${subscription.productId} FOR SHARE
         `
         if (
           terms.productId !== subscription.productId ||
           subscription.productTypeSnapshot !== 'SUBSCRIPTION' ||
-          products[0]?.type !== 'SUBSCRIPTION'
+          product?.type !== 'SUBSCRIPTION'
         )
           throw new ApiError(
             409,
@@ -125,11 +129,17 @@ export function renewalOrderCreationService(database: PrismaClient) {
           if (
             order.paymentStatus === 'PAID' &&
             order.fulfillmentStatus === 'PROCESSING' &&
-            order.paidAt &&
-            order.paymentConfirmedAt &&
             !order.fulfilledAt
-          )
+          ) {
+            const payments = await lockedPaymentFacts(tx, order.id)
+            if (!hasConfirmedFullPayment(order, payments))
+              throw new ApiError(
+                409,
+                'RENEWAL_ORDER_CONFLICT',
+                '续费订单缺少一致的确认付款流水',
+              )
             return renewalResponse(order, targetId)
+          }
           if (
             (order.paymentStatus !== 'UNPAID' &&
               order.paymentStatus !== 'PENDING_VERIFICATION') ||
@@ -158,6 +168,14 @@ export function renewalOrderCreationService(database: PrismaClient) {
           })
         }
 
+        // Archive prevents a new order, including replacements. Existing orders retain their history.
+        if (product.archivedAt !== null)
+          throw new ApiError(
+            409,
+            'PRODUCT_ARCHIVED',
+            '归档商品不能创建续费订单',
+          )
+
         // Prisma can supply its own default timestamps. Set the persisted
         // deadline anchor explicitly from the database clock.
         const [{ createdAt }] = await tx.$queryRaw<{ createdAt: Date }[]>`
@@ -180,7 +198,9 @@ export function renewalOrderCreationService(database: PrismaClient) {
               productDescriptionSnapshot:
                 subscription.productDescriptionSnapshot,
               productTypeSnapshot: 'SUBSCRIPTION',
-              priceSnapshotFen: terms.amountFen,
+              // Preserve the configured price at subscription creation and freeze this trusted renewal quote separately.
+              priceSnapshotFen: subscription.priceSnapshotFen,
+              renewalPriceSnapshotFen: terms.amountFen,
               termSnapshot: terms.termSnapshot,
               servicePeriodUnitSnapshot: terms.servicePeriodUnit,
               servicePeriodCountSnapshot: terms.servicePeriodCount,
@@ -212,6 +232,7 @@ export function renewalOrderCreationService(database: PrismaClient) {
               version: order.version,
               amountFen: order.amountFen,
               priceSnapshotFen: order.priceSnapshotFen,
+              renewalPriceSnapshotFen: order.renewalPriceSnapshotFen,
               paymentStatus: order.paymentStatus,
               fulfillmentStatus: order.fulfillmentStatus,
             },

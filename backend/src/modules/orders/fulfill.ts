@@ -7,6 +7,7 @@ import { ApiError } from '../../http/errors.ts'
 import { mutation } from '../subscriptions/idempotency.ts'
 import { adminOrderDto, adminOrderSelect } from './dto.ts'
 import { buildOrderSnapshot, orderRevisionSelect } from './revisions.ts'
+import { hasConfirmedFullPayment } from './payment-facts.ts'
 import { paymentSelect } from './payments.ts'
 import { creationForm } from './create-form.ts'
 import { canonicalBillingTimezone, periodEnd } from './service-period.ts'
@@ -109,27 +110,8 @@ export function orderFulfillmentService(database: PrismaClient) {
           !order.product
         )
           throw ineligible()
-        const receipts = payments.filter(
-          (p) =>
-            p.kind === 'PAYMENT' &&
-            (p.status === 'CONFIRMED' || p.confirmedAt !== null),
-        )
-        const receipt = receipts[0]
         if (order.paymentStatus === 'PAID') {
-          if (
-            order.amountFen <= 0 ||
-            !order.paidAt ||
-            !order.paymentConfirmedAt ||
-            receipts.length !== 1 ||
-            receipt?.status !== 'CONFIRMED' ||
-            receipt.amountFen !== order.amountFen ||
-            receipt.occurredAt.getTime() !== order.paidAt.getTime() ||
-            receipt.confirmedAt?.getTime() !==
-              order.paymentConfirmedAt.getTime() ||
-            order.paidAt > order.paymentConfirmedAt ||
-            payments.some((p) => p.kind === 'REFUND' || p.status === 'PENDING')
-          )
-            throw ineligible()
+          if (!hasConfirmedFullPayment(order, payments)) throw ineligible()
         } else if (
           order.paymentStatus !== 'NOT_REQUIRED' ||
           order.amountFen !== 0 ||
