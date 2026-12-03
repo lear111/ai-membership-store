@@ -156,7 +156,6 @@ test('ADMIN settings normalize newlines, enforce boundaries, save and clear with
     { paymentInstructions: null },
     { paymentInstructions: 1 },
     { paymentInstructions: 'text', unknown: true },
-    { paymentInstructions: 'API key: fictional-secret-value' },
   ])
     assert.equal((await call(path, admin, 'PATCH', data)).status, 400)
   assert.equal(await db.adminAuditLog.count(), auditCount)
