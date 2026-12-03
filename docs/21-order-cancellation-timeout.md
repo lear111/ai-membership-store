@@ -8,6 +8,8 @@
 
 This stage implements manual cancellation and the 24-hour automatic cancellation worker. It does not implement payment confirmation, refund completion, fulfillment, supplier APIs, notifications, frontend order-management UI, or development database deployment.
 
+> **T28.1 scope extension (merged PR #62; not deployed):** The internal SYSTEM timeout Worker now also processes visible, subscription-linked USER/RENEWAL orders using the same 24-hour database-clock predicate and atomic cancellation/history path. The CUSTOMER/ADMIN manual cancellation APIs remain restricted to ordinary orders; renewal payment/refund/fulfillment are still outside scope. A new renewal intent may cancel an expired old renewal and create its replacement in one transaction. See [T28.1](39-renewal-order-creation-timeout.md). Historical T16 test evidence below retains its original scope.
+
 ## 1. Endpoints and roles
 
 | Method | Path | Principal |
@@ -62,7 +64,7 @@ An unconfirmed PENDING PAYMENT transaction must not remain confirmable after the
 Run a background worker once per minute. It uses database UTC time, never a process-local clock, to find orders where `createdAt + 24 hours <= UTC_TIMESTAMP(3)` and payment confirmation has not completed.
 
 Eligible timeout rows:
-- Visible ordinary USER/ADMIN orders only; exclude hidden/system renewal orders.
+- Visible ordinary USER/ADMIN INITIAL/ONE_TIME orders, plus visible USER/RENEWAL with non-NULL subscriptionId (T28.1 extension); exclude hidden SYSTEM_RENEWAL and all other unsupported combinations.
 - `paymentStatus IN (UNPAID, PENDING_VERIFICATION)` and `fulfillmentStatus=NOT_STARTED`.
 - `cancelledAt IS NULL`, `paidAt IS NULL`, `paymentConfirmedAt IS NULL`, and no fulfillment completion.
 - The original createdAt deadline has passed.
