@@ -4,6 +4,7 @@ import { transaction } from '../../db/transaction.ts'
 import { ApiError } from '../../http/errors.ts'
 import { wechatPaymentService } from '../settings/wechat-payment.ts'
 import { mutation } from '../subscriptions/idempotency.ts'
+import { enqueuePaymentClaim } from '../notifications/service.ts'
 import { customerOrderDto } from './dto.ts'
 import { buildOrderSnapshot, orderRevisionSelect } from './revisions.ts'
 
@@ -24,6 +25,7 @@ const missing = () => new ApiError(404, 'NOT_FOUND', '订单不存在')
 export function customerWechatPayment(
   db: PrismaClient,
   storageDirectory?: string,
+  emailNotificationsEnabled = false,
 ) {
   const wechat = wechatPaymentService(db, storageDirectory)
   return {
@@ -106,7 +108,7 @@ export function customerWechatPayment(
           })
           const before = state(order.version, 'UNPAID')
           const after = state(saved.version, saved.paymentStatus)
-          await tx.orderEvent.create({
+          const event = await tx.orderEvent.create({
             data: {
               orderId,
               eventType: 'NOTE',
@@ -117,6 +119,8 @@ export function customerWechatPayment(
               toStateJson: after,
             },
           })
+          if (emailNotificationsEnabled)
+            await enqueuePaymentClaim(tx, event.id, saved.kind)
           if (admin)
             await tx.adminAuditLog.create({
               data: {

@@ -161,6 +161,7 @@ export function adminOrderRoutes(database: PrismaClient) {
 export function customerOrderRoutes(
   database: PrismaClient,
   storageDirectory?: string,
+  emailNotificationsEnabled = false,
 ) {
   const router = Router(),
     service = orderReadService(database)
@@ -168,7 +169,11 @@ export function customerOrderRoutes(
   const edit = orderEditService(database)
   const cancel = orderCancellationService(database)
   const settings = settingsService(database)
-  const wechat = customerWechatPayment(database, storageDirectory)
+  const wechat = customerWechatPayment(
+    database,
+    storageDirectory,
+    emailNotificationsEnabled,
+  )
   router.get('/orders/:id/wechat-qr', async (request, response) => {
     orderDetailQuery.parse(request.query)
     const bytes = await wechat.image(

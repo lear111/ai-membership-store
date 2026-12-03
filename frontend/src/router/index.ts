@@ -2,7 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import StoreLayout from '../layouts/StoreLayout.vue'
 import AdminLayout from '../layouts/AdminLayout.vue'
 import { auth } from '../stores/auth'
-import { isPurchasePath } from './customer-redirect'
+import { customerRedirect, isPurchasePath } from './customer-redirect'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -118,7 +118,11 @@ window.addEventListener('membership:unauthenticated', () => {
   else if (router.currentRoute.value.meta.customerSubscriptions)
     void router.replace({
       path: '/login',
-      query: { redirect: '/subscriptions' },
+      query: {
+        redirect:
+          customerRedirect(router.currentRoute.value.fullPath) ??
+          '/subscriptions',
+      },
     })
   else if (router.currentRoute.value.meta.customerPurchase)
     void router.replace({

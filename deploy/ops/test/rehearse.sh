@@ -305,7 +305,11 @@ counts() {
 counts "$source_id" >"$root/source-counts"
 counts "$target_id" >"$root/restored-counts"
 diff -u "$root/source-counts" "$root/restored-counts"
-[[ $(wc -l <"$root/source-counts") == 14 ]]
+expected_tables=14
+if [[ -f "$root/app/backend/prisma/migrations/20261202010000_email_notifications/migration.sql" ]]; then
+  expected_tables=15
+fi
+[[ $(wc -l <"$root/source-counts") == "$expected_tables" ]]
 diff -r "$root/images" "$restore_images/${root#/}/images"
 printf 'Exact table counts matched across %s tables. Both restored images are byte-identical.\n' "$(wc -l <"$root/source-counts")"
 docker cp "$target_id:/var/lib/mysql/public_key.pem" "$root/target.pem"

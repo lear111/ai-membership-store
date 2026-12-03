@@ -57,7 +57,7 @@ def verified_operations(path, expected_digest):
                     if name not in {"release.json", "SHA256SUMS"} and not MIGRATION.fullmatch(name):
                         continue
                     limit = 16 * 1024 * 1024 if name == "SHA256SUMS" else 1024 * 1024
-                    if not member.isfile() or member.size > limit or name in members or len(members) >= 19:
+                    if not member.isfile() or member.size > limit or name in members or len(members) >= 20:
                         raise Failure("OPERATIONS_ARCHIVE_LAYOUT")
                     members[name] = archive.extractfile(member).read()
             while stream.read(1024 * 1024):

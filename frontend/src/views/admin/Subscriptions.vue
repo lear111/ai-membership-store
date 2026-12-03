@@ -4,6 +4,7 @@ import { api, type Customer, type CustomerList } from '../../api/client'
 import { readProducts, type Product } from '../../api/products'
 import {
   loadSubscription,
+  previewDirectRenewal,
   eventLabels,
   type Subscription,
   type SubscriptionEvent,
@@ -61,6 +62,7 @@ const form = reactive({
   formData: {} as FormData,
 })
 const timezone = computed(() => settings.state.value.timezone)
+const suggestedExpiry = ref<string | null>(null)
 const title = computed(
   () =>
     ({
@@ -215,16 +217,19 @@ async function open(
   formError.value = ''
   busy.value = true
   try {
-    selected.value = await loadSubscription(s.id)
+    const preview = action === 'renew' ? await previewDirectRenewal(s.id) : null
+    selected.value = preview?.subscription ?? (await loadSubscription(s.id))
+    suggestedExpiry.value = preview?.suggestedExpiresAt ?? null
     const current = selected.value
     Object.assign(form, {
       userId: current.userId,
       productId: current.productId,
       startedAt: businessInput(current.startedAt, timezone.value),
-      expiresAt:
-        action === 'renew'
-          ? ''
-          : businessInput(current.expiresAt, timezone.value),
+      expiresAt: preview
+        ? preview.suggestedExpiresAt
+          ? businessInput(preview.suggestedExpiresAt, timezone.value)
+          : ''
+        : businessInput(current.expiresAt, timezone.value),
       price: String(current.renewalPriceFen / 100),
       note: current.note ?? '',
       reason: '',
@@ -271,7 +276,12 @@ async function submit() {
         path += '/renew'
         body = {
           ...common,
-          newExpiresAt: businessUtc(form.expiresAt, timezone.value),
+          newExpiresAt:
+            suggestedExpiry.value &&
+            form.expiresAt ===
+              businessInput(suggestedExpiry.value, timezone.value)
+              ? suggestedExpiry.value
+              : businessUtc(form.expiresAt, timezone.value),
           renewalPriceFen: parsePrice(form.price),
         }
       } else {
@@ -688,13 +698,14 @@ onMounted(async () => {
             /></ElFormItem>
           </div>
           <p v-if="mode === 'renew'" class="muted">
-            直接修改当前订阅的到期时间，不自动按周期加时，不创建订单或付款记录。
+            <template v-if="suggestedExpiry">
+              系统已按订阅账期预填建议到期时间，可修改，确认后保存。
+            </template>
+            <template v-else>请手动填写新的到期时间，确认后保存。</template>
           </p>
           <template v-if="mode !== 'renew'"
             ><h3>服务信息</h3>
-            <p class="muted">
-              按商品表单填写服务信息。
-            </p>
+            <p class="muted">按商品表单填写服务信息。</p>
             <ProductFormInputs
               v-if="schema"
               v-model="form.formData"

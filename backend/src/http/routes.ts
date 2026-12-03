@@ -101,7 +101,11 @@ export function applicationRoutes(database: PrismaClient, env: Environment) {
   router.use(
     '/customer',
     authenticate,
-    customerOrderRoutes(database, env.WECHAT_QR_STORAGE_DIR),
+    customerOrderRoutes(
+      database,
+      env.WECHAT_QR_STORAGE_DIR,
+      env.EMAIL_NOTIFICATIONS_ENABLED === 'true',
+    ),
     customerPurchaseRoutes(database),
     customerSubscriptionRoutes(database),
   )

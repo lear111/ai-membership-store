@@ -29,8 +29,11 @@ async function snapshot() {
     FROM _prisma_migrations ORDER BY migration_name
   `
   const expected = releaseMigrations()
-  if (phase === 'before') expected.delete(newMigration)
-  assert.equal(history.length, phase === 'before' ? 16 : 17)
+  if (phase === 'before') {
+    expected.delete(newMigration)
+    expected.delete('20261202010000_email_notifications')
+  }
+  assert.equal(history.length, phase === 'before' ? 16 : 18)
   assert.deepEqual(
     history.map((row) => row.name).sort(),
     [...expected.keys()].sort(),
@@ -66,7 +69,7 @@ async function snapshot() {
     `,
     indexes: await db.$queryRaw`
       SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, INDEX_TYPE
-      FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
+      FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> 'EmailNotification'
       ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
     `,
     foreignKeys: await db.$queryRaw`
@@ -77,7 +80,11 @@ async function snapshot() {
   }
   return {
     creator: creator.clause,
-    history: history.filter((row) => row.name !== newMigration),
+    history: history.filter(
+      (row) =>
+        row.name !== newMigration &&
+        row.name !== '20261202010000_email_notifications',
+    ),
 
     orders: await db.order.findMany({
       select: { ...orderRevisionSelect, renewalDeadlineAt: false },

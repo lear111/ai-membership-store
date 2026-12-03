@@ -59,7 +59,7 @@ class WindowsBackupTests(unittest.TestCase):
     def test_original_archive_digests_and_migration_chains(self):
         with tempfile.TemporaryDirectory() as tmp:
             restored = {}
-            for count in (14, 15, 16, 17):
+            for count in (14, 15, 16, 17, 18):
                 with self.subTest(count=count):
                     path = Path(tmp) / f"operations-{count}.tar.gz"
                     sha = f"{count:040x}"

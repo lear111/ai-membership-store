@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import type { PrismaClient } from '../../generated/prisma/client.ts'
 import { id } from '../users/schemas.ts'
+import { nextRenewalEnd } from '../orders/service-period.ts'
 import { creationKey } from '../orders/create-schemas.ts'
 import {
   renewalQuoteService,
@@ -75,6 +76,41 @@ export function customerSubscriptionRoutes(database: PrismaClient) {
 export function subscriptionRoutes(database: PrismaClient) {
   const router = Router()
   const service = subscriptionService(database)
+  router.get(
+    '/subscriptions/:id/direct-renewal-preview',
+    async (request, response) => {
+      emptyQuery.parse(request.query)
+      const subscription = await service.detail(id.parse(request.params.id))
+      const {
+        billingAnchorAt,
+        billingTimezone,
+        expiresAt,
+        servicePeriodUnitSnapshot,
+        servicePeriodCountSnapshot,
+      } = subscription
+      let suggestedExpiresAt: Date | null = null
+      if (
+        billingAnchorAt &&
+        billingTimezone &&
+        servicePeriodUnitSnapshot &&
+        servicePeriodCountSnapshot
+      )
+        try {
+          suggestedExpiresAt = nextRenewalEnd(
+            billingAnchorAt,
+            expiresAt,
+            billingTimezone,
+            servicePeriodUnitSnapshot,
+            servicePeriodCountSnapshot,
+          )
+        } catch {
+          // Keep the editable field empty when a stored historical calendar cannot be reproduced.
+        }
+      response
+        .set('Cache-Control', 'no-store')
+        .json({ subscription, suggestedExpiresAt })
+    },
+  )
   router.get('/subscriptions', async (request, response) => {
     response.json(
       await service.list(schemas.listSubscriptions.parse(request.query)),

@@ -50,6 +50,9 @@ const customerSubscriptionsOnly = process.argv.includes(
 )
 const registrationOnly = process.argv.includes('--registration-only')
 const invitationsOnly = process.argv.includes('--invitations-only')
+const emailOnly = process.argv.includes('--email-notifications-only')
+const emailUpgrade = emailOnly && !requestedFreshInstall && !browserMode
+const emailMigration = '20261202010000_email_notifications'
 const renewalOnly = process.argv.includes('--renewal-orders-only')
 const catalogOnly = process.argv.includes('--catalog-only')
 const coversOnly = process.argv.includes('--covers-only')
@@ -75,6 +78,7 @@ const creationOnly =
 const invitationMigration = '20261124000000_customer_invitation_registration'
 const invitationUpgradeSnapshot = join(directory, 'invitation-upgrade.json')
 const renewalMigration = '20261202000000_renewal_lifecycle'
+const emailUpgradeSnapshot = join(directory, 'email-upgrade.json')
 const renewalUpgradeSnapshot = join(directory, 'renewal-upgrade.json')
 const renewalUpgrade = renewalOnly && !requestedFreshInstall && !browserMode
 const previousMigrations = join(directory, 'previous-migrations')
@@ -85,6 +89,7 @@ const revisionUpgradeSnapshot = join(directory, 'revision-upgrade.json')
 // Full regression first verifies history in a separate disposable project, then
 // runs its existing empty-database suites against this independently fresh one.
 const freshInstall =
+  emailOnly ||
   renewalOnly ||
   creationOnly ||
   revisionsOnly ||
@@ -236,6 +241,7 @@ try {
     !productsOnly &&
     !revisionsOnly &&
     !creationOnly &&
+    !emailOnly &&
     !renewalOnly &&
     !requestedFreshInstall
   )
@@ -255,6 +261,7 @@ try {
     !productsOnly &&
     !revisionsOnly &&
     !creationOnly &&
+    !emailOnly &&
     !renewalOnly &&
     !requestedFreshInstall
   )
@@ -301,6 +308,7 @@ try {
     ADMIN_EMAIL: 'owner@example.com',
     ADMIN_PASSWORD: adminPassword,
     FOUNDATION_DB_TEST: project,
+    EMAIL_NOTIFICATIONS_ENABLED: 'false',
     WECHAT_QR_STORAGE_DIR: qrStorageDirectory,
     PRODUCT_COVER_STORAGE_DIR: coverStorageDirectory,
   }
@@ -577,10 +585,14 @@ try {
 
   const invitationUpgrade =
     invitationsOnly && !browserMode && !requestedFreshInstall
-  if (invitationUpgrade || renewalUpgrade) {
+  if (invitationUpgrade || renewalUpgrade || emailUpgrade) {
     mkdirSync(previousMigrations)
     const migrationDirectory = join(cwd, 'prisma/migrations')
-    const next = renewalUpgrade ? renewalMigration : invitationMigration
+    const next = emailUpgrade
+      ? emailMigration
+      : renewalUpgrade
+        ? renewalMigration
+        : invitationMigration
     const history = readdirSync(migrationDirectory).filter(
       (name) => /^2026/.test(name) && name < next,
     )
@@ -610,7 +622,15 @@ try {
         migrationEnv,
       ),
     )
-    if (renewalUpgrade) {
+    if (emailUpgrade) {
+      console.info(
+        run(
+          process.execPath,
+          ['test/integration/email-upgrade.ts', 'before', emailUpgradeSnapshot],
+          env,
+        ),
+      )
+    } else if (renewalUpgrade) {
       console.info(
         run(
           process.execPath,
@@ -683,6 +703,14 @@ try {
     ['scripts/prisma.ts', 'migrate', 'deploy'],
     migrationEnv,
   )
+  if (emailUpgrade)
+    console.info(
+      run(
+        process.execPath,
+        ['test/integration/email-upgrade.ts', 'after', emailUpgradeSnapshot],
+        env,
+      ),
+    )
   if (renewalUpgrade) {
     console.info(
       run(
@@ -798,7 +826,15 @@ try {
     // Fresh runner-owned database, fictional login/settings fixtures; never Seed.
     run(process.execPath, ['test/integration/product-fixture.ts'], env)
   }
-  if (renewalOnly && !browserMode) {
+  if (emailOnly && !browserMode) {
+    console.info(
+      run(
+        process.execPath,
+        ['--test', 'test/integration/email-notifications.test.ts'],
+        env,
+      ),
+    )
+  } else if (renewalOnly && !browserMode) {
     console.info(
       run(
         process.execPath,
@@ -919,8 +955,8 @@ try {
       try {
         const versions = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL');
         const tables = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()');
-        assert.equal(Number(versions[0].n), 17);
-        assert.equal(Number(tables[0].n), 14);
+        assert.equal(Number(versions[0].n), 18);
+        assert.equal(Number(tables[0].n), 15);
         if (await db.user.count() === 0) {
           await db.user.create({ data: { loginEmail: 'model-fixture@example.com', role: 'ADMIN', status: 'DISABLED' } });
           await db.appSettings.create({ data: { id: 1, storeName: 'Isolated model fixture', ownerEmail: 'model-fixture@example.com' } });
@@ -1012,23 +1048,25 @@ try {
                 ? ['registration.spec.ts']
                 : purchaseOnly
                   ? ['customer-purchase.spec.ts']
-                  : customerSubscriptionsOnly
-                    ? ['customer-subscriptions.spec.ts']
-                    : catalogOnly
-                      ? ['public-catalog.spec.ts']
-                      : customerCenterOnly
-                        ? ['customer-order-center.spec.ts']
-                        : adminCenterOnly
-                          ? ['admin-order-center.spec.ts']
-                          : fulfillmentOnly
-                            ? ['manual-fulfillment.spec.ts']
-                            : allBrowserFiles
-                              ? readdirSync(join(cwd, '../e2e')).filter(
-                                  (file) =>
-                                    file.endsWith('.spec.ts') &&
-                                    file !== 'auth.spec.ts',
-                                )
-                              : []),
+                  : emailOnly
+                    ? ['email-notifications.spec.ts']
+                    : customerSubscriptionsOnly
+                      ? ['customer-subscriptions.spec.ts']
+                      : catalogOnly
+                        ? ['public-catalog.spec.ts']
+                        : customerCenterOnly
+                          ? ['customer-order-center.spec.ts']
+                          : adminCenterOnly
+                            ? ['admin-order-center.spec.ts']
+                            : fulfillmentOnly
+                              ? ['manual-fulfillment.spec.ts']
+                              : allBrowserFiles
+                                ? readdirSync(join(cwd, '../e2e')).filter(
+                                    (file) =>
+                                      file.endsWith('.spec.ts') &&
+                                      file !== 'auth.spec.ts',
+                                  )
+                                : []),
           ...process.argv
             .slice(2)
             .filter(
@@ -1047,6 +1085,7 @@ try {
                   '--admin-orders-only',
                   '--customer-orders-only',
                   '--customer-subscriptions-only',
+                  '--email-notifications-only',
                   '--registration-only',
                   '--invitations-only',
                   '--catalog-only',
@@ -1182,6 +1221,7 @@ try {
   }
   if (existsSync(invitationUpgradeSnapshot))
     unlinkSync(invitationUpgradeSnapshot)
+  if (existsSync(emailUpgradeSnapshot)) unlinkSync(emailUpgradeSnapshot)
   if (existsSync(renewalUpgradeSnapshot)) unlinkSync(renewalUpgradeSnapshot)
   if (existsSync(previousConfig)) unlinkSync(previousConfig)
   if (existsSync(previousMigrations)) {

@@ -7,6 +7,7 @@ it('preserves customer destinations and accepts strict purchase paths', () => {
     '/orders',
     '/account/orders',
     '/subscriptions',
+    '/subscriptions?subscriptionId=d9875975-e589-4c41-8e6e-a41a20b81721',
     '/purchase/product-ABC_123',
     '/purchase/' + 'a'.repeat(100),
   ])
@@ -29,6 +30,8 @@ it('rejects external, malformed and noncanonical redirect paths', () => {
     '/purchase/_a',
     '/purchase/' + 'a'.repeat(101),
     '/admin/orders',
+    '/subscriptions?subscriptionId=not-an-id',
+    '/subscriptions?subscriptionId=d9875975-e589-4c41-8e6e-a41a20b81721&next=//evil.example',
     ['/purchase/valid-slug', '/admin/orders'],
     null,
     undefined,

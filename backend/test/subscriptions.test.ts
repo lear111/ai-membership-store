@@ -162,9 +162,11 @@ test('subscription input rejects privileged fields, invalid fen, dates, keys and
 })
 test('scheduler prevents overlapping runs and waits for its current batch during stop', async () => {
   let calls = 0,
-    release = () => {}
+    release = () => {},
+    signal: AbortSignal | undefined
   const stop = startExpiryScheduler(
-    async () => {
+    async (activeSignal) => {
+      signal = activeSignal
       calls++
       await new Promise<void>((resolve) => {
         release = resolve
@@ -174,7 +176,9 @@ test('scheduler prevents overlapping runs and waits for its current batch during
     () => assert.fail('Unexpected error'),
   )
   assert.equal(calls, 1)
+  assert.equal(signal?.aborted, false)
   const stopping = stop()
+  assert.equal(signal?.aborted, true)
   release()
   await stopping
   assert.equal(calls, 1)
