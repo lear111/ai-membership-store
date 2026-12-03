@@ -10,6 +10,11 @@ import { operationalStatus } from './http/operational-status.ts'
 import { subscriptionService } from './modules/subscriptions/service.ts'
 import { startExpiryScheduler } from './modules/subscriptions/scheduler.ts'
 import {
+  emailWorker,
+  queueExpiryReminders,
+} from './modules/notifications/service.ts'
+import { tencentSesSender } from './modules/notifications/tencent-ses.ts'
+import {
   orderTimeoutService,
   startOrderTimeoutScheduler,
 } from './modules/orders/timeout.ts'
@@ -24,6 +29,7 @@ try {
   )
   let stopExpiry: () => Promise<void> = async () => {}
   let stopOrders: () => Promise<void> = async () => {}
+  let stopEmails: () => Promise<void> = async () => {}
   let shuttingDown = false
   const server = createApp(
     () => checkDatabase(database),
@@ -44,6 +50,33 @@ try {
       () => {},
       operations.observe('orderTimeout'),
     )
+    if (env.EMAIL_NOTIFICATIONS_ENABLED === 'true') {
+      const send = emailWorker(
+        database,
+        tencentSesSender(
+          env.TENCENT_SES_SECRET_ID!,
+          env.TENCENT_SES_SECRET_KEY!,
+        ),
+      )
+      stopEmails = startExpiryScheduler(
+        async () => {
+          try {
+            await queueExpiryReminders(database)
+          } finally {
+            await send()
+          }
+          return 0
+        },
+        () =>
+          operations.log({
+            event: 'worker',
+            result: 'failed',
+            errorCode: 'EMAIL_WORKER_FAILED',
+          }),
+        undefined,
+        false,
+      )
+    }
     operations.log({ event: 'startup', result: 'listening' })
   })
   const drain = createGracefulShutdown(
@@ -61,6 +94,7 @@ try {
         }),
       () => stopExpiry(),
       () => stopOrders(),
+      () => stopEmails(),
     ],
     () => database.$disconnect(),
   )

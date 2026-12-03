@@ -448,6 +448,41 @@ model AppSettings {
   updatedAt           DateTime @updatedAt @db.DateTime(3)
 }
 
+enum EmailNotificationKind {
+  ADMIN_ORDER_PAYMENT_CLAIMED
+  ADMIN_RENEWAL_PAYMENT_CLAIMED
+  ADMIN_SUBSCRIPTION_EXPIRY_REMINDER
+  CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER
+}
+
+enum EmailNotificationStatus {
+  PENDING
+  SENDING
+  ACCEPTED
+  FAILED
+  UNKNOWN
+  SKIPPED
+}
+
+model EmailNotification {
+  id                String                  @id @default(uuid()) @db.VarChar(36)
+  kind              EmailNotificationKind
+  referenceId       String                  @db.VarChar(36)
+  cycle             String                  @default("") @db.VarChar(64)
+  recipientId       String                  @db.VarChar(36)
+  status            EmailNotificationStatus @default(PENDING)
+  attempts          Int                     @default(0)
+  availableAt       DateTime                @default(now()) @db.DateTime(3)
+  startedAt         DateTime?               @db.DateTime(3)
+  acceptedAt        DateTime?               @db.DateTime(3)
+  providerMessageId String?                 @db.VarChar(128)
+  lastError         String?                 @db.VarChar(32)
+  createdAt         DateTime                @default(now()) @db.DateTime(3)
+
+  @@unique([kind, referenceId, cycle, recipientId])
+  @@index([status, availableAt, id])
+}
+
 model IdempotencyRecord {
   id           String   @id @default(uuid()) @db.VarChar(36)
   actorUserId  String   @db.VarChar(36)

@@ -48,6 +48,7 @@ BASE_TRIGGERS = {
     "OrderRevision_immutable_update", "OrderRevision_immutable_delete",
 }
 RENEWAL_LIFECYCLE_MIGRATION = "20261202000000_renewal_lifecycle"
+EMAIL_NOTIFICATIONS_MIGRATION = "20261202010000_email_notifications"
 RENEWAL_LIFECYCLE_TRIGGERS = {
     "Order_require_renewal_deadline", "Order_freeze_renewal_deadline",
     "OrderRevision_renewal_deadline_insert",
@@ -112,7 +113,7 @@ def release_migrations(directory):
 def migration_checksums(scripts):
     # A historical restore uses the operations archive for that backup's release.
     t25 = "20261124000000_customer_invitation_registration"
-    additions = [t25, "20261201000000_customer_renewal_order_creator", RENEWAL_LIFECYCLE_MIGRATION]
+    additions = [t25, "20261201000000_customer_renewal_order_creator", RENEWAL_LIFECYCLE_MIGRATION, EMAIL_NOTIFICATIONS_MIGRATION]
     present = [name for name in additions if name in scripts]
     if present != additions[:len(present)] or len(scripts) != 14 + len(present):
         raise Failure("OPERATIONS_MIGRATIONS_MISSING")
@@ -143,7 +144,10 @@ def inventory(mysql, expected):
     if any(row[0] in {"routines", "events"} or
            (row[0] == "tables" and row[2:4] != ["BASE TABLE", "InnoDB"]) for row in data):
         raise Failure("UNSUPPORTED_DATABASE_OBJECT")
-    if set(tables) != TABLES:
+    expected_tables = (
+        TABLES | {"EmailNotification"} if EMAIL_NOTIFICATIONS_MIGRATION in expected else TABLES
+    )
+    if set(tables) != expected_tables:
         raise Failure("DATABASE_SCHEMA_INCOMPLETE")
     migrations = rows(mysql, """
         SELECT JSON_ARRAY(migration_name,checksum,finished_at IS NOT NULL,rolled_back_at IS NULL)

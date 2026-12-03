@@ -153,9 +153,26 @@ const appEnv = databaseEnv
     API_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
     WECHAT_QR_STORAGE_DIR: storageDirectory,
     PRODUCT_COVER_STORAGE_DIR: storageDirectory,
+    EMAIL_NOTIFICATIONS_ENABLED: z.enum(['true', 'false']).default('false'),
+    TENCENT_SES_SECRET_ID: z.string().optional(),
+    TENCENT_SES_SECRET_KEY: z.string().optional(),
   })
   .superRefine((env, context) => {
     const production = env.NODE_ENV === 'production'
+    if (env.EMAIL_NOTIFICATIONS_ENABLED === 'true')
+      for (const field of [
+        'TENCENT_SES_SECRET_ID',
+        'TENCENT_SES_SECRET_KEY',
+      ] as const)
+        if (
+          !/^[a-zA-Z0-9_-]{16,128}$/.test(env[field] ?? '') ||
+          env[field]?.startsWith('replace_with_')
+        )
+          context.addIssue({
+            code: 'custom',
+            path: [field],
+            message: 'SES credential missing or invalid',
+          })
     const originIsValid = production ? productionAppUrl : localAppUrl
     if (!originIsValid(env.APP_BASE_URL))
       context.addIssue({

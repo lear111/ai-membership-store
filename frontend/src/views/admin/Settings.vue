@@ -68,12 +68,12 @@ onMounted(load)
               v-model="form.storeName"
               maxlength="80"
               aria-label="店铺名称" /></ElFormItem
-          ><ElFormItem label="管理员通知邮箱"
+          ><ElFormItem label="店铺联系邮箱"
             ><ElInput
               v-model="form.ownerEmail"
               type="email"
               maxlength="254"
-              aria-label="管理员通知邮箱"
+              aria-label="店铺联系邮箱"
           /></ElFormItem>
         </div>
         <ElFormItem label="业务时区"
@@ -89,7 +89,7 @@ onMounted(load)
           保存，页面日期按此设置展示。
         </p>
         <p class="inline-note">
-          通知邮箱不改变管理员登录邮箱，本阶段不发送任何邮件。
+          邮件启用后，待核款和到期提醒发送到各管理员账号的通知邮箱，留空时使用该账号的注册邮箱。
         </p>
         <ElFormItem label="商家备注">
           <ElInput

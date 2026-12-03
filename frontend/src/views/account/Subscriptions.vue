@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { CalendarDays } from '@lucide/vue'
 import { ApiError } from '../../api/client'
 import { customerOrderLocation } from '../../api/customer-orders'
@@ -13,6 +13,7 @@ import {
   type CustomerSubscription,
 } from '../../api/customer-subscriptions'
 import { date, money } from '../../stores/format'
+import { parseSubscriptionId } from '../../router/customer-redirect'
 import { businessDate } from '../admin/orders/state'
 
 const filters = ['ALL', 'ACTIVE', 'EXPIRED', 'TERMINATED'] as const
@@ -66,6 +67,7 @@ function filter(value: (typeof filters)[number]) {
 }
 
 const router = useRouter()
+const route = useRoute()
 const quote = shallowRef<RenewalQuote>()
 const renewalError = ref('')
 const renewalEnded = ref(false)
@@ -147,7 +149,21 @@ function closeDetail() {
   detailSequence++
   detailId.value = ''
   detail.value = undefined
+  if ('subscriptionId' in route.query) {
+    const { subscriptionId: _subscriptionId, ...query } = route.query
+    void _subscriptionId
+    void router.replace({ path: route.path, query })
+  }
 }
+
+watch(
+  () => route.query.subscriptionId,
+  (value) => {
+    const id = parseSubscriptionId(value)
+    if (id) void openDetail(id)
+  },
+  { immediate: true },
+)
 
 onMounted(() => load())
 onBeforeUnmount(() => {

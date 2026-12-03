@@ -10,7 +10,7 @@ import {
   newToken,
   tokenHash,
 } from '../../src/modules/auth/security.ts'
-import { integrationEnvironment } from './support.ts'
+import { activeCredentials, integrationEnvironment } from './support.ts'
 
 const env = integrationEnvironment()
 const db = createDatabase(env.DATABASE_URL)
@@ -62,14 +62,16 @@ async function call(
 before(async () => {
   const [adminUser, ...users] = await Promise.all([
     db.user.findFirstOrThrow({ where: { role: 'ADMIN' } }),
-    ...(['ACTIVE', 'PENDING_ACTIVATION', 'DISABLED'] as const).map((status) =>
-      db.user.create({
-        data: {
-          role: 'CUSTOMER',
-          status,
-          loginEmail: randomUUID() + '@example.com',
-        },
-      }),
+    ...(['ACTIVE', 'PENDING_ACTIVATION', 'DISABLED'] as const).map(
+      async (status) =>
+        db.user.create({
+          data: {
+            role: 'CUSTOMER',
+            status,
+            ...(status === 'ACTIVE' ? await activeCredentials() : {}),
+            loginEmail: randomUUID() + '@example.com',
+          },
+        }),
     ),
   ])
   adminId = adminUser.id

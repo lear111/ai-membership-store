@@ -576,7 +576,7 @@ test('settings save to database, reload with brand and reject invalid timezone',
     .getByRole('textbox', { name: '店铺名称', exact: true })
     .fill('持久化测试商城')
   await page
-    .getByRole('textbox', { name: '管理员通知邮箱', exact: true })
+    .getByRole('textbox', { name: '店铺联系邮箱', exact: true })
     .fill('notifications@example.com')
   await page.getByRole('textbox', { name: '业务时区', exact: true }).fill('UTC')
   const saved = page.waitForResponse(
@@ -601,7 +601,7 @@ test('settings save to database, reload with brand and reject invalid timezone',
     page.getByRole('textbox', { name: '业务时区', exact: true }),
   ).toHaveValue('UTC')
   await expect(
-    page.getByRole('textbox', { name: '管理员通知邮箱', exact: true }),
+    page.getByRole('textbox', { name: '店铺联系邮箱', exact: true }),
   ).toHaveValue('notifications@example.com')
   await page
     .getByRole('textbox', { name: '业务时区', exact: true })

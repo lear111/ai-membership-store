@@ -26,7 +26,6 @@ class OperationalTests(unittest.TestCase):
     def test_inventory_requires_exact_triggers_for_each_reviewed_chain(self):
         directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
         scripts = sorted(directory.glob("*/migration.sql"))
-        tables = [["tables", name, "BASE TABLE", "InnoDB"] for name in sorted(backup.TABLES)]
         original = {
             "Order_renewal_immutable_update", "Order_paid_renewal_delete", "Order_new_source_insert",
             "Order_source_immutable_update", "Order_delete_guard", "Order_version_insert",
@@ -35,10 +34,12 @@ class OperationalTests(unittest.TestCase):
         }
         added = {"Order_require_renewal_deadline", "Order_freeze_renewal_deadline",
                  "OrderRevision_renewal_deadline_insert"}
-        for count in (14, 15, 16, 17):
+        for count in (14, 15, 16, 17, 18):
+            names = backup.TABLES | {"EmailNotification"} if count == 18 else backup.TABLES
+            tables = [["tables", name, "BASE TABLE", "InnoDB"] for name in sorted(names)]
             expected = backup.migration_checksums({p.parent.name: p.read_bytes() for p in scripts[:count]})
             migrations = [[name, next(iter(hashes)), 1, 1] for name, hashes in expected.items()]
-            required = original | added if count == 17 else original
+            required = original | added if count >= 17 else original
             variants = [required, required | {"unexpected"}, required - {"Order_delete_guard"},
                         (required - {"Order_version_insert"}) | {"unexpected"}]
             variants.extend(required ^ {name} for name in added)
@@ -71,7 +72,7 @@ class OperationalTests(unittest.TestCase):
     def test_release_history_accepts_previous_archive_and_rejects_mixed_chain(self):
         directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
         current = release_migrations(directory)
-        self.assertEqual(len(current), 17)
+        self.assertEqual(len(current), 18)
         t25 = "20261124000000_customer_invitation_registration"
         with tempfile.TemporaryDirectory() as root:
             prior = Path(root)

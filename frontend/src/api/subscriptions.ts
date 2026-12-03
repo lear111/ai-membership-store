@@ -61,3 +61,10 @@ export const eventLabels: Record<string, string> = {
 export const loadSubscription = async (id: string) =>
   (await api<{ subscription: Subscription }>('/admin/subscriptions/' + id))
     .subscription
+
+export const previewDirectRenewal = (id: string) =>
+  api<{ subscription: Subscription; suggestedExpiresAt: string | null }>(
+    '/admin/subscriptions/' +
+      encodeURIComponent(id) +
+      '/direct-renewal-preview',
+  )

@@ -72,13 +72,13 @@ function interceptTransactions(
   })
 }
 
-test('fresh 17-migration database enforces creator combinations with FK and old guards retained', async () => {
+test('fresh 18-migration database enforces creator combinations with FK and old guards retained', async () => {
   const f = await newFixture()
   const other = await newFixture()
   const [history] = await db.$queryRaw<{ n: bigint }[]>`
     SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
   `
-  assert.equal(Number(history.n), 17)
+  assert.equal(Number(history.n), 18)
   const [engine] = await db.$queryRaw<
     { version: string }[]
   >`SELECT VERSION() AS version`
