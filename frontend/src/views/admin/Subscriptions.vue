@@ -698,7 +698,10 @@ onMounted(async () => {
             /></ElFormItem>
           </div>
           <p v-if="mode === 'renew'" class="muted">
-            直接修改当前订阅的到期时间，不自动按周期加时，不创建订单或付款记录。
+            <template v-if="suggestedExpiry">
+              系统已按订阅账期预填建议到期时间，可修改，确认后保存。
+            </template>
+            <template v-else>请手动填写新的到期时间，确认后保存。</template>
           </p>
           <template v-if="mode !== 'renew'"
             ><h3>服务信息</h3>

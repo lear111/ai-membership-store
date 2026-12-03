@@ -16,7 +16,8 @@ import type {
 const adminExpiry = 'ADMIN_SUBSCRIPTION_EXPIRY_REMINDER'
 const customerExpiry = 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
 const twoDays = 48 * 60 * 60 * 1000
-const hour = 60 * 60 * 1000
+const minute = 60_000
+const hour = 60 * minute
 const activeAdmins = { role: 'ADMIN', status: 'ACTIVE' } as const
 const addressSelect = { notificationEmail: true, loginEmail: true } as const
 type Tx = Prisma.TransactionClient
@@ -150,7 +151,11 @@ async function currentRenewal(
   })
 }
 
-export async function queueExpiryReminders(db: PrismaClient) {
+export async function queueExpiryReminders(
+  db: PrismaClient,
+  signal?: AbortSignal,
+) {
+  if (signal?.aborted) return 0
   const now = await databaseNow(db)
   const admins = await db.user.findMany({
     where: activeAdmins,
@@ -159,7 +164,7 @@ export async function queueExpiryReminders(db: PrismaClient) {
   const pageSize = 100
   let after: string | undefined
   let queued = 0
-  for (;;) {
+  while (!signal?.aborted) {
     const subscriptions = await db.subscription.findMany({
       where: {
         id: after ? { gt: after } : undefined,
@@ -172,6 +177,7 @@ export async function queueExpiryReminders(db: PrismaClient) {
     })
     const tasks: Prisma.EmailNotificationCreateManyInput[] = []
     for (const sub of subscriptions) {
+      if (signal?.aborted) return queued
       if (!due(sub, now)) continue
       const target = { referenceId: sub.id, cycle: cycle(sub, now) }
       for (const admin of admins)
@@ -190,7 +196,7 @@ export async function queueExpiryReminders(db: PrismaClient) {
           })
       }
     }
-    if (tasks.length)
+    if (tasks.length && !signal?.aborted)
       queued += (
         await db.emailNotification.createMany({
           data: tasks,
@@ -200,12 +206,13 @@ export async function queueExpiryReminders(db: PrismaClient) {
     if (subscriptions.length < pageSize) return queued
     after = subscriptions.at(-1)!.id
   }
+  return queued
 }
 
 async function prepare(
   db: Tx,
   job: EmailNotification,
-): Promise<NotificationMessage | null> {
+): Promise<NotificationMessage | 'DEFERRED' | null> {
   const recipient = await db.user.findUnique({
     where: { id: job.recipientId },
     select: { ...addressSelect, status: true, role: true },
@@ -270,7 +277,8 @@ async function prepare(
   if (customer) {
     if (sub.userId !== job.recipientId) return null
     const order = await currentRenewal(db, sub.id, now)
-    if (order && order.paymentStatus !== 'UNPAID') return null
+    // An unsuccessful verification can restore the same renewal to UNPAID.
+    if (order && order.paymentStatus !== 'UNPAID') return 'DEFERRED'
     return {
       kind: job.kind,
       address: to,
@@ -311,40 +319,47 @@ async function prepare(
 }
 
 const maxAttempts = 5
+type NotificationResult = SendResult | { status: 'SKIPPED' | 'DEFERRED' }
 
 export function emailWorker(db: PrismaClient, send: SendNotification) {
-  return async () => {
+  return async (signal?: AbortSignal) => {
+    if (signal?.aborted) return
     // A lost process may have submitted the message. Never replay an uncertain submission.
     await db.$executeRaw`UPDATE EmailNotification SET status='UNKNOWN',lastError='SEND_INTERRUPTED'
       WHERE status='SENDING' AND startedAt < DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE)`
-    for (let count = 0; count < 20; count++) {
+    for (let count = 0; count < 20 && !signal?.aborted; count++) {
       const job = await transaction(db, async (tx) => {
+        if (signal?.aborted) return null
         const [next] = await tx.$queryRaw<
-          { id: string }[]
-        >`SELECT id FROM EmailNotification
+          { id: string; startedAt: Date }[]
+        >`SELECT id, UTC_TIMESTAMP(3) AS startedAt FROM EmailNotification
           WHERE status='PENDING' AND availableAt <= UTC_TIMESTAMP(3)
           ORDER BY availableAt,id LIMIT 1 FOR UPDATE SKIP LOCKED`
-        if (!next) return null
+        if (!next || signal?.aborted) return null
         return tx.emailNotification.update({
           where: { id: next.id },
           data: {
             status: 'SENDING',
             attempts: { increment: 1 },
-            startedAt: await databaseNow(tx),
+            startedAt: next.startedAt,
           },
         })
       })
       if (!job) break
-      let message: NotificationMessage | null
-      let result: SendResult | { status: 'SKIPPED' }
+      let message: Awaited<ReturnType<typeof prepare>>
       try {
         message = await transaction(db, (tx) => prepare(tx, job))
       } catch {
         await finish(job, { status: 'REJECTED' }, 'PREPARE_FAILED')
         continue
       }
+      if (!message || message === 'DEFERRED') {
+        await finish(job, { status: message ?? 'SKIPPED' })
+        continue
+      }
+      let result: SendResult
       try {
-        result = message ? await send(message) : { status: 'SKIPPED' }
+        result = await send(message)
       } catch {
         result = { status: 'UNKNOWN' }
       }
@@ -354,7 +369,7 @@ export function emailWorker(db: PrismaClient, send: SendNotification) {
 
   async function finish(
     job: EmailNotification,
-    result: SendResult | { status: 'SKIPPED' },
+    result: NotificationResult,
     error?: string,
   ) {
     const now = await databaseNow(db)
@@ -363,12 +378,24 @@ export function emailWorker(db: PrismaClient, send: SendNotification) {
       status: 'SENDING' as const,
       attempts: job.attempts,
     }
+    if (result.status === 'DEFERRED') {
+      await db.emailNotification.updateMany({
+        where,
+        data: {
+          status: 'PENDING',
+          attempts: { decrement: 1 },
+          availableAt: new Date(+now + minute),
+          startedAt: null,
+        },
+      })
+      return
+    }
     if (result.status === 'REJECTED') {
       await db.emailNotification.updateMany({
         where,
         data: {
           status: job.attempts >= maxAttempts ? 'FAILED' : 'PENDING',
-          availableAt: new Date(+now + 60_000 * 2 ** (job.attempts - 1)),
+          availableAt: new Date(+now + minute * 2 ** (job.attempts - 1)),
           lastError: error ?? 'PROVIDER_REJECTED',
         },
       })

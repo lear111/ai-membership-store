@@ -1,22 +1,23 @@
 import type { SweepObserver } from '../../http/operational-status.ts'
 
 export function startExpiryScheduler(
-  sweep: () => Promise<number>,
+  sweep: (signal: AbortSignal) => Promise<number>,
   onError: () => void,
   observe?: SweepObserver,
   drainBatches = true,
 ) {
   let running: Promise<void> | undefined
-  let stopped = false
+  const controller = new AbortController()
+  const { signal } = controller
   const tick = () => {
-    if (running || stopped) return
+    if (running || signal.aborted) return
     observe?.started()
     running = (async () => {
       let backlog = false
       let failed = false
       try {
-        while (!stopped) {
-          const full = (await sweep()) === 100
+        while (!signal.aborted) {
+          const full = (await sweep(signal)) === 100
           backlog ||= full
           if (!full || !drainBatches) break
         }
@@ -33,7 +34,7 @@ export function startExpiryScheduler(
   timer.unref()
   tick()
   return async () => {
-    stopped = true
+    controller.abort()
     clearInterval(timer)
     await running
   }

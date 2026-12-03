@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { after, before, test } from 'node:test'
 import { createApp } from '../../src/app.ts'
 import { createDatabase } from '../../src/db/client.ts'
@@ -11,6 +11,8 @@ import {
   tokenHash,
 } from '../../src/modules/auth/security.ts'
 import { customerWechatPayment } from '../../src/modules/orders/payment-claim.ts'
+import { offlinePaymentService } from '../../src/modules/orders/payments.ts'
+import { startExpiryScheduler } from '../../src/modules/subscriptions/scheduler.ts'
 import {
   emailWorker,
   queueExpiryReminders,
@@ -317,34 +319,176 @@ test('expiry window ignores record age; administrators and customers apply separ
   )
 })
 
-test('delivery rechecks eligibility and never retries uncertain acceptance', async () => {
+test('a failed payment verification restores the same deferred reminder and sends it only once', async () => {
   const f = await renewalFixture(db, new Date(+(await now()) + 4 * hour))
+  const order = await db.order.create({ data: f.orderData() })
   await queueExpiryReminders(db)
-  await db.order.create({
-    data: f.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
-  })
+  const where = { referenceId: f.subscription.id, recipientId: f.buyer.id }
+  const queued = await db.emailNotification.findFirstOrThrow({ where })
+  const claim = await customerWechatPayment(db).claim(
+    order.id,
+    f.buyer.id,
+    order.version,
+    randomUUID(),
+    'CUSTOMER',
+    'fixture-deferred-claim',
+  )
+  assert.equal(claim.order.paymentStatus, 'PENDING_VERIFICATION')
+
   const calls: NotificationMessage[] = []
   const worker = emailWorker(db, async (message) => {
     calls.push(message)
-    return { status: 'UNKNOWN' }
+    return message.kind === 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
+      ? { status: 'ACCEPTED', providerMessageId: 'fixture-deferred-receipt' }
+      : { status: 'UNKNOWN' }
   })
   await worker()
-  const jobs = await db.emailNotification.findMany({
-    where: { referenceId: f.subscription.id },
+  const deferred = await db.emailNotification.findUniqueOrThrow({
+    where: { id: queued.id },
   })
-  assert.equal(
-    jobs.find((job) => job.recipientId === f.buyer.id)?.status,
-    'SKIPPED',
-  )
+  assert.equal(deferred.status, 'PENDING')
+  assert.equal(deferred.attempts, 0)
+  assert.equal(deferred.startedAt, null)
+  assert(deferred.availableAt > (await now()))
   assert(
-    jobs
-      .filter((job) => job.recipientId !== f.buyer.id)
-      .every((job) => job.attempts === 1 && job.status === 'UNKNOWN'),
+    !calls.some(
+      (message) => message.fields.subscription_id === f.subscription.id,
+    ),
   )
-  const sent = calls.length
+
+  const payments = offlinePaymentService(db)
+  const recorded = await payments.write(
+    {
+      operation: 'PAYMENT_RECORDED',
+      id: order.id,
+      input: {
+        expectedVersion: claim.order.version,
+        amountFen: order.amountFen,
+        channel: 'WECHAT',
+        occurredAt: (await now()).toISOString(),
+      },
+    },
+    adminId,
+    randomUUID(),
+    'fixture-deferred-record',
+  )
+  const failed = await payments.write(
+    {
+      operation: 'PAYMENT_FAILED',
+      id: recorded.paymentTransaction.id,
+      input: {
+        expectedVersion: recorded.order.version,
+        reason: '验收流水未实际到账',
+      },
+    },
+    adminId,
+    randomUUID(),
+    'fixture-deferred-fail',
+  )
+  assert.equal(failed.order.paymentStatus, 'UNPAID')
+  assert.equal(failed.paymentTransaction.status, 'FAILED')
+  assert.equal(await queueExpiryReminders(db), 0)
+
+  // Advance only this job's due time to exercise the next sweep without sleeping.
+  await db.emailNotification.update({
+    where: { id: queued.id },
+    data: { availableAt: await now() },
+  })
+  const initialCalls = calls.length
+  await Promise.all([worker(), worker()])
   await worker()
-  assert.equal(calls.length, sent)
+  assert.equal(calls.length, initialCalls + 1)
+  assert.equal(calls.at(-1)?.fields.subscription_id, f.subscription.id)
+  const [accepted] = await db.emailNotification.findMany({ where })
+  assert.equal(await db.emailNotification.count({ where }), 1)
+  assert.equal(accepted.id, queued.id)
+  assert.equal(accepted.attempts, 1)
+  assert.equal(accepted.status, 'ACCEPTED')
+  assert.equal(accepted.providerMessageId, 'fixture-deferred-receipt')
+  const admins = await db.emailNotification.findMany({
+    where: { referenceId: f.subscription.id, recipientId: { not: f.buyer.id } },
+  })
+  assert(admins.length > 0)
+  assert(admins.every((job) => job.status === 'UNKNOWN' && job.attempts === 1))
 })
+
+test(
+  'stopping the scheduler completes the active email and leaves the next one queued',
+  { timeout: 15000 },
+  async () => {
+    const f = await renewalFixture(db)
+    const order = await db.order.create({ data: f.orderData() })
+    await customerWechatPayment(db, undefined, true).claim(
+      order.id,
+      f.buyer.id,
+      order.version,
+      randomUUID(),
+      'CUSTOMER',
+      'fixture-stop-claim',
+    )
+    const event = await db.orderEvent.findFirstOrThrow({
+      where: { orderId: order.id },
+    })
+    const jobs = { referenceId: event.id }
+    const queued = await db.emailNotification.count({ where: jobs })
+    assert(queued > 1)
+    const gates = new EventEmitter()
+    const entered = once(gates, 'entered')
+    const completed = once(gates, 'completed')
+    const release = once(gates, 'release')
+    let calls = 0
+    let errors = 0
+    const worker = emailWorker(db, async () => {
+      calls++
+      gates.emit('entered')
+      await release
+      return { status: 'ACCEPTED', providerMessageId: 'fixture-stop-receipt' }
+    })
+    const stop = startExpiryScheduler(
+      async (signal) => {
+        try {
+          await worker(signal)
+          return 0
+        } finally {
+          gates.emit('completed')
+        }
+      },
+      () => {
+        errors++
+      },
+    )
+    try {
+      await Promise.race([entered, completed])
+      assert.equal(calls, 1)
+      const stopping = stop()
+      assert.equal(
+        await db.emailNotification.count({
+          where: { ...jobs, status: 'SENDING' },
+        }),
+        1,
+      )
+      gates.emit('release')
+      await stopping
+      assert.equal(errors, 0)
+      assert.equal(calls, 1)
+      assert.equal(
+        await db.emailNotification.count({
+          where: { ...jobs, status: 'ACCEPTED' },
+        }),
+        1,
+      )
+      assert.equal(
+        await db.emailNotification.count({
+          where: { ...jobs, status: 'PENDING', attempts: 0 },
+        }),
+        queued - 1,
+      )
+    } finally {
+      gates.emit('release')
+      await stop()
+    }
+  },
+)
 
 test('direct renewal preview is administrator-only, read-only and preserves the 31st calendar anchor', async () => {
   const f = await renewalFixture(db, new Date('2031-02-28T08:00:00.000Z'))

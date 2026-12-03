@@ -99,6 +99,9 @@ test('direct renewal prefill is read-only and an edited date is saved', async ({
   await expect(dateInput).toHaveValue(
     businessInput('2031-03-31T08:00:00.000Z', settings.timezone),
   )
+  await expect(
+    form.getByText('系统已按订阅账期预填建议到期时间，可修改，确认后保存。'),
+  ).toBeVisible()
   await form.getByRole('button', { name: 'Close this dialog' }).click()
   expect(
     (
@@ -126,4 +129,14 @@ test('direct renewal prefill is read-only and an edited date is saved', async ({
   expect(
     await db.order.count({ where: { subscriptionId: f.subscription.id } }),
   ).toBe(0)
+  await expect(form).not.toBeVisible()
+  await db.subscription.update({
+    where: { id: f.subscription.id },
+    data: { billingAnchorAt: null },
+  })
+  await renew.click()
+  await expect(dateInput).toHaveValue('')
+  await expect(
+    form.getByText('请手动填写新的到期时间，确认后保存。'),
+  ).toBeVisible()
 })

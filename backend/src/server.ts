@@ -59,11 +59,11 @@ try {
         ),
       )
       stopEmails = startExpiryScheduler(
-        async () => {
+        async (signal) => {
           try {
-            await queueExpiryReminders(database)
+            await queueExpiryReminders(database, signal)
           } finally {
-            await send()
+            if (!signal.aborted) await send(signal)
           }
           return 0
         },
