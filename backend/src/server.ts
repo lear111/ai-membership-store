@@ -19,6 +19,8 @@ import {
   startOrderTimeoutScheduler,
 } from './modules/orders/timeout.ts'
 
+const templateId = (value?: string) =>
+  value === undefined ? undefined : Number(value)
 const operations = operationalStatus()
 try {
   if (process.argv.includes('--production')) requireProductionMode()
@@ -56,6 +58,19 @@ try {
         tencentSesSender(
           env.TENCENT_SES_SECRET_ID!,
           env.TENCENT_SES_SECRET_KEY!,
+          {
+            adminTemplates: {
+              ADMIN_ORDER_PAYMENT_CLAIMED: templateId(
+                env.TENCENT_SES_ADMIN_ORDER_TEMPLATE_ID,
+              ),
+              ADMIN_RENEWAL_PAYMENT_CLAIMED: templateId(
+                env.TENCENT_SES_ADMIN_RENEWAL_TEMPLATE_ID,
+              ),
+              ADMIN_SUBSCRIPTION_EXPIRY_REMINDER: templateId(
+                env.TENCENT_SES_ADMIN_EXPIRY_TEMPLATE_ID,
+              ),
+            },
+          },
         ),
       )
       stopEmails = startExpiryScheduler(

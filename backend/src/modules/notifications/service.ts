@@ -2,6 +2,7 @@ import type {
   EmailNotification,
   Prisma,
   PrismaClient,
+  PaymentStatus,
   Subscription,
 } from '../../generated/prisma/client.ts'
 import { z } from 'zod'
@@ -30,6 +31,37 @@ function address(user: Address) {
   return result.success ? result.data : null
 }
 const nickname = (value: string | null) => value?.trim() || '未设置昵称'
+const singleLine = (value?: string | null) =>
+  value?.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]+/gu, ' ').trim() ?? ''
+const adminCustomerSelect = {
+  id: true,
+  adminLabel: true,
+  username: true,
+  loginEmail: true,
+} as const
+function administratorCustomer(
+  user: Prisma.UserGetPayload<{ select: typeof adminCustomerSelect }>,
+) {
+  const name = singleLine(user.username)
+  const registration = singleLine(user.loginEmail)
+  return {
+    customer_display_name:
+      singleLine(user.adminLabel) ||
+      name ||
+      registration.split('@')[0] ||
+      '档案 ' + user.id.slice(0, 8),
+    customer_name: nickname(name),
+    registration_email: registration || '—',
+  }
+}
+
+const renewalStatus: Partial<Record<PaymentStatus, string>> = {
+  UNPAID: '待付款',
+  PENDING_VERIFICATION: '待核款',
+  PAID: '待履约',
+  NOT_REQUIRED: '待履约',
+}
+
 const databaseNow = async (db: Pick<Tx, '$queryRaw'>) =>
   (await db.$queryRaw<{ now: Date }[]>`SELECT UTC_TIMESTAMP(3) AS now`)[0].now
 
@@ -72,6 +104,12 @@ const subscriptionSelect = {
     select: { ...addressSelect, username: true, role: true, status: true },
   },
 } as const
+const adminSubscriptionSelect = {
+  sourceType: true,
+  sourceOrder: { select: { orderNo: true } },
+  user: { select: adminCustomerSelect },
+} as const
+
 type ReminderSubscription = Prisma.SubscriptionGetPayload<{
   select: typeof subscriptionSelect
 }>
@@ -147,7 +185,7 @@ async function currentRenewal(
         ],
       },
     },
-    select: { paymentStatus: true, amountFen: true },
+    select: { paymentStatus: true, amountFen: true, orderNo: true },
   })
 }
 
@@ -240,7 +278,7 @@ async function prepare(
           select: {
             orderNo: true,
             productTypeSnapshot: true,
-            user: { select: { loginEmail: true, username: true } },
+            user: { select: adminCustomerSelect },
           },
         },
       },
@@ -251,18 +289,26 @@ async function prepare(
       job.kind === 'ADMIN_RENEWAL_PAYMENT_CLAIMED'
         ? '续费订单待核款'
         : '订单待核款'
+    const subject = prefix + title + ' · ' + order.orderNo
+    const productType =
+      order.productTypeSnapshot === 'SUBSCRIPTION' ? '订阅商品' : '一次性商品'
     return {
       kind: job.kind,
       address: to,
-      subject: prefix + title + ' · ' + order.orderNo,
+      subject,
       fields: {
         order_no: order.orderNo,
-        product_type:
-          order.productTypeSnapshot === 'SUBSCRIPTION'
-            ? '订阅商品'
-            : '一次性商品',
+        product_type: productType,
         customer_name: nickname(order.user.username),
         registration_email: order.user.loginEmail ?? '—',
+      },
+      adminV13: {
+        subject: singleLine(subject),
+        fields: {
+          order_no: singleLine(order.orderNo),
+          product_type: productType,
+          ...administratorCustomer(order.user),
+        },
       },
     }
   }
@@ -293,6 +339,12 @@ async function prepare(
       },
     }
   }
+  const adminSub = await db.subscription.findUniqueOrThrow({
+    where: { id: sub.id },
+    select: adminSubscriptionSelect,
+  })
+  const identity = administratorCustomer(adminSub.user)
+  const renewal = await currentRenewal(db, sub.id, now)
   const zone = canonicalBillingTimezone(settings?.timezone ?? 'Asia/Shanghai')
   const label =
     new Intl.DateTimeFormat('zh-CN', {
@@ -314,6 +366,28 @@ async function prepare(
       product_name: sub.productNameSnapshot,
       subscription_period: sub.termSnapshot,
       expires_at: label,
+    },
+    adminV13: {
+      subject: singleLine(
+        prefix + '订阅即将到期 · ' + identity.customer_display_name,
+      ),
+      fields: {
+        ...identity,
+        source_order_no: adminSub.sourceOrder
+          ? singleLine(adminSub.sourceOrder.orderNo)
+          : adminSub.sourceType === 'ADMIN'
+            ? '手动创建'
+            : '—',
+        product_name: singleLine(sub.productNameSnapshot),
+        subscription_period: singleLine(sub.termSnapshot),
+        expires_at: label,
+        renewal_status:
+          (renewal && renewalStatus[renewal.paymentStatus]) ?? '暂无有效续费单',
+        renewal_order_line: renewal
+          ? '\n续费订单号　' + singleLine(renewal.orderNo)
+          : '',
+        subscription_id: sub.id,
+      },
     },
   }
 }

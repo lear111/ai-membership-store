@@ -440,3 +440,19 @@ test('invalid production origins and implicit bootstrap mode exit before connect
     assert.ok(!result.stdout.includes('API listening'))
   }
 })
+
+test('SES administrator template IDs are optional and cannot reuse an existing template', () => {
+  const order = 'TENCENT_SES_ADMIN_ORDER_TEMPLATE_ID'
+  const renewal = 'TENCENT_SES_ADMIN_RENEWAL_TEMPLATE_ID'
+  assert.equal(parseEnvironment(valid)[order], undefined)
+  assert.equal(parseEnvironment({ ...valid, [order]: '123' })[order], '123')
+  for (const invalid of ['239372', '239375', '0', 'any', '1000000000000000'])
+    assert.throws(
+      () => parseEnvironment({ ...valid, [order]: invalid }),
+      new RegExp(order),
+    )
+  assert.throws(
+    () => parseEnvironment({ ...valid, [order]: '123', [renewal]: '123' }),
+    new RegExp(renewal),
+  )
+})

@@ -8,6 +8,8 @@ import {
   isPrivateProductionImageDirectory,
 } from './image-directories.ts'
 
+import { legacyTemplateIds } from './email-templates.ts'
+
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]'])
 const mode = z
   .enum(['development', 'test', 'production'])
@@ -146,6 +148,10 @@ const storageDirectory = z
   .trim()
   .refine((value) => isAbsolute(value) && !value.includes('\0'))
   .optional()
+const optionalTemplateId = z
+  .string()
+  .regex(/^[1-9][0-9]{0,14}$/)
+  .optional()
 const appEnv = databaseEnv
   .extend({
     NODE_ENV: mode,
@@ -156,6 +162,9 @@ const appEnv = databaseEnv
     EMAIL_NOTIFICATIONS_ENABLED: z.enum(['true', 'false']).default('false'),
     TENCENT_SES_SECRET_ID: z.string().optional(),
     TENCENT_SES_SECRET_KEY: z.string().optional(),
+    TENCENT_SES_ADMIN_ORDER_TEMPLATE_ID: optionalTemplateId,
+    TENCENT_SES_ADMIN_RENEWAL_TEMPLATE_ID: optionalTemplateId,
+    TENCENT_SES_ADMIN_EXPIRY_TEMPLATE_ID: optionalTemplateId,
   })
   .superRefine((env, context) => {
     const production = env.NODE_ENV === 'production'
@@ -173,6 +182,23 @@ const appEnv = databaseEnv
             path: [field],
             message: 'SES credential missing or invalid',
           })
+    const usedTemplateIds = new Set<number>(Object.values(legacyTemplateIds))
+    for (const field of [
+      'TENCENT_SES_ADMIN_ORDER_TEMPLATE_ID',
+      'TENCENT_SES_ADMIN_RENEWAL_TEMPLATE_ID',
+      'TENCENT_SES_ADMIN_EXPIRY_TEMPLATE_ID',
+    ] as const) {
+      const raw = env[field]
+      if (raw === undefined) continue
+      const id = Number(raw)
+      if (usedTemplateIds.has(id))
+        context.addIssue({
+          code: 'custom',
+          path: [field],
+          message: 'Use a distinct approved template ID',
+        })
+      usedTemplateIds.add(id)
+    }
     const originIsValid = production ? productionAppUrl : localAppUrl
     if (!originIsValid(env.APP_BASE_URL))
       context.addIssue({
