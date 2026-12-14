@@ -180,12 +180,26 @@ test('admin email link survives login and refresh, and opens a record outside pa
   const detailResponse = page.waitForResponse(
     (r) => new URL(r.url()).pathname === detailPath && r.ok(),
   )
+  const firstPageResponse = page.waitForResponse((r) => {
+    const url = new URL(r.url())
+    return (
+      url.pathname === '/api/v1/admin/subscriptions' &&
+      url.searchParams.get('page') === '1' &&
+      r.ok()
+    )
+  })
   await login(page, env.ADMIN_EMAIL, env.ADMIN_PASSWORD)
   await expect(page).toHaveURL(new URL(link, env.APP_BASE_URL).href)
   expect((await (await detailResponse).json()).subscription.id).toBe(
     subscription.id,
   )
-  await expect(page.getByRole('button', { name: '下一页' })).toBeEnabled()
+  const list = (await (await firstPageResponse).json()) as {
+    items: { id: string }[]
+    total: number
+  }
+  expect(list.items).toHaveLength(20)
+  expect(list.total).toBeGreaterThan(20)
+  expect(list.items.map(({ id }) => id)).not.toContain(subscription.id)
   const detail = page.getByRole('dialog', { name: '订阅详情' })
   await expect(detail).toContainText(expected.productNameSnapshot)
   await expect(detail).toContainText('隔离验收内部备注')
