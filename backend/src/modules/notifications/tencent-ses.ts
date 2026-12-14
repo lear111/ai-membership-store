@@ -1,21 +1,23 @@
 import { createHash, createHmac } from 'node:crypto'
 import type { EmailNotificationKind } from '../../generated/prisma/enums.ts'
 
+import {
+  legacyTemplateIds,
+  type AdminTemplateKind,
+} from '../../config/email-templates.ts'
+
 const host = 'ses.tencentcloudapi.com'
 const from = '大肥鱼的小店 <notify@notice.treenewbee.cloud>'
 const contentType = 'application/json; charset=utf-8'
-const templates = {
-  ADMIN_ORDER_PAYMENT_CLAIMED: 239372,
-  ADMIN_RENEWAL_PAYMENT_CLAIMED: 239373,
-  ADMIN_SUBSCRIPTION_EXPIRY_REMINDER: 239374,
-  CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER: 239375,
-} satisfies Record<EmailNotificationKind, number>
-
-export type NotificationMessage = {
-  kind: EmailNotificationKind
-  address: string
+type TemplateContent = {
   subject: string
   fields: Record<string, string>
+}
+
+export type NotificationMessage = TemplateContent & {
+  kind: EmailNotificationKind
+  address: string
+  adminV13?: TemplateContent
 }
 
 export type SendResult =
@@ -32,17 +34,30 @@ const hmac = (key: string | Buffer, text: string) =>
 export function tencentSesSender(
   secretId: string,
   secretKey: string,
-  request = fetch,
-  clock = Date.now,
+  {
+    request = fetch,
+    clock = Date.now,
+    adminTemplates = {},
+  }: {
+    request?: typeof fetch
+    clock?: () => number
+    adminTemplates?: Partial<Record<AdminTemplateKind, number>>
+  } = {},
 ): SendNotification {
   return async (message) => {
+    const adminId =
+      message.kind === 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
+        ? undefined
+        : adminTemplates[message.kind]
+    const content = adminId === undefined ? message : message.adminV13
+    if (!content) return { status: 'REJECTED' }
     const body = JSON.stringify({
       FromEmailAddress: from,
       Destination: [message.address],
-      Subject: message.subject,
+      Subject: content.subject,
       Template: {
-        TemplateID: templates[message.kind],
-        TemplateData: JSON.stringify(message.fields),
+        TemplateID: adminId ?? legacyTemplateIds[message.kind],
+        TemplateData: JSON.stringify(content.fields),
       },
       TriggerType: 1,
     })

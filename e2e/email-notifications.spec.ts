@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { createDatabase } from '../backend/src/db/client.ts'
 import {
@@ -27,11 +28,13 @@ async function signIn(context: BrowserContext, id: string) {
   ])
 }
 
-async function login(page: Page, email: string) {
+async function login(
+  page: Page,
+  email: string,
+  password = 'IsolatedNonLoginFixture2357!',
+) {
   await page.getByRole('textbox', { name: '登录邮箱' }).fill(email)
-  await page
-    .getByLabel('密码', { exact: true })
-    .fill('IsolatedNonLoginFixture2357!')
+  await page.getByLabel('密码', { exact: true }).fill(password)
   await page.getByRole('button', { name: '登录', exact: true }).click()
 }
 
@@ -139,4 +142,138 @@ test('direct renewal prefill is read-only and an edited date is saved', async ({
   await expect(
     form.getByText('请手动填写新的到期时间，确认后保存。'),
   ).toBeVisible()
+})
+
+const adminSubscriptionLink = (id: string) =>
+  '/admin/subscriptions?subscriptionId=' + id
+
+test('admin email link survives login and refresh, and opens a record outside page one', async ({
+  page,
+}) => {
+  const { buyer, subscription } = await renewalFixture(db)
+  await db.user.update({
+    where: { id: buyer.id },
+    data: { adminLabel: '隔离验收内部备注' },
+  })
+  const expected = await db.subscription.update({
+    where: { id: subscription.id },
+    data: {
+      createdAt: new Date('2024-01-01T00:00:00Z'),
+      productNameSnapshot: '同名订阅验收目标',
+    },
+  })
+  await db.subscription.createMany({
+    data: Array.from({ length: 21 }, () => ({
+      ...subscription,
+      id: randomUUID(),
+      productNameSnapshot: expected.productNameSnapshot,
+      expiresAt: new Date(+subscription.expiresAt + 86400000),
+      formSchemaSnapshot: { fields: [] },
+      formData: {},
+    })),
+  })
+  const link = adminSubscriptionLink(subscription.id)
+  await page.goto(link)
+  await expect(page.getByRole('heading', { name: '管理员登录' })).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('redirect')).toBe(link)
+  const detailPath = '/api/v1/admin/subscriptions/' + subscription.id
+  const detailResponse = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === detailPath && r.ok(),
+  )
+  const firstPageResponse = page.waitForResponse((r) => {
+    const url = new URL(r.url())
+    return (
+      url.pathname === '/api/v1/admin/subscriptions' &&
+      url.searchParams.get('page') === '1' &&
+      r.ok()
+    )
+  })
+  await login(page, env.ADMIN_EMAIL, env.ADMIN_PASSWORD)
+  await expect(page).toHaveURL(new URL(link, env.APP_BASE_URL).href)
+  expect((await (await detailResponse).json()).subscription.id).toBe(
+    subscription.id,
+  )
+  const list = (await (await firstPageResponse).json()) as {
+    items: { id: string }[]
+    total: number
+  }
+  expect(list.items).toHaveLength(20)
+  expect(list.total).toBeGreaterThan(20)
+  expect(list.items.map(({ id }) => id)).not.toContain(subscription.id)
+  const detail = page.getByRole('dialog', { name: '订阅详情' })
+  await expect(detail).toContainText(expected.productNameSnapshot)
+  await expect(detail).toContainText('隔离验收内部备注')
+  await page.reload()
+  await expect(detail).toContainText(expected.productNameSnapshot)
+  await detail.getByRole('button', { name: 'Close this dialog' }).click()
+  await expect(page).toHaveURL(
+    new URL('/admin/subscriptions', env.APP_BASE_URL).href,
+  )
+  await expect(detail).not.toBeVisible()
+  expect(
+    await db.subscription.findUnique({ where: { id: subscription.id } }),
+  ).toEqual(expected)
+  expect(
+    await db.order.count({ where: { subscriptionId: subscription.id } }),
+  ).toBe(0)
+  expect(
+    await db.subscriptionEvent.count({
+      where: { subscriptionId: subscription.id },
+    }),
+  ).toBe(0)
+})
+
+test('authenticated admin sees the subscription list for missing or invalid email targets', async ({
+  page,
+  context,
+}) => {
+  const { buyer, subscription } = await renewalFixture(db)
+  const admin = await db.user.findFirstOrThrow({
+    where: { role: 'ADMIN', status: 'ACTIVE' },
+  })
+  await signIn(context, admin.id)
+  await page.goto(adminSubscriptionLink(subscription.id))
+  const detail = page.getByRole('dialog', { name: '订阅详情' })
+  await expect(detail).toContainText(subscription.productNameSnapshot)
+  await page.goto(adminSubscriptionLink(randomUUID()))
+  await expect(
+    page.getByRole('alert').filter({ hasText: '订阅不存在' }),
+  ).toBeVisible()
+  await expect(page.getByRole('heading', { name: '订阅管理' })).toBeVisible()
+  await expect(detail).not.toBeVisible()
+  for (const query of [
+    'not-a-uuid',
+    '',
+    subscription.id + '&subscriptionId=' + buyer.id,
+  ]) {
+    await page.goto(adminSubscriptionLink(query))
+    await expect(
+      page.getByRole('alert').filter({ hasText: '订阅链接无效' }),
+    ).toBeVisible()
+    await expect(page.getByRole('heading', { name: '订阅管理' })).toBeVisible()
+    await expect(detail).not.toBeVisible()
+  }
+})
+
+test('customer cannot use the admin email link or read their private label', async ({
+  page,
+  context,
+}) => {
+  const { buyer, subscription } = await renewalFixture(db)
+  const label = '管理员后台专用备注'
+  await db.user.update({ where: { id: buyer.id }, data: { adminLabel: label } })
+  await signIn(context, buyer.id)
+  await page.goto(adminSubscriptionLink(subscription.id))
+  await expect(page).toHaveURL(new URL('/profile', env.APP_BASE_URL).href)
+  await expect(page.getByText(label)).toHaveCount(0)
+  const forbidden = await page.request.get(
+    '/api/v1/admin/subscriptions/' + subscription.id,
+  )
+  expect(forbidden.status()).toBe(403)
+  expect(await forbidden.text()).not.toContain(label)
+  const owned = await page.request.get(
+    '/api/v1/customer/subscriptions/' + subscription.id,
+  )
+  expect(owned.ok()).toBe(true)
+  expect(await owned.text()).not.toContain(label)
 })

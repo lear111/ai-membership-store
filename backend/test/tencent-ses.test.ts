@@ -41,9 +41,10 @@ test('SES sends only the approved template variables and distinguishes acceptanc
       Response: { RequestId: 'request', MessageId: 'accepted' },
     })
   }
-  const send = tencentSesSender('fixture-id', 'fixture-key', mock, () =>
-    Date.parse('2026-12-02T01:00:00Z'),
-  )
+  const send = tencentSesSender('fixture-id', 'fixture-key', {
+    request: mock,
+    clock: () => Date.parse('2026-12-02T01:00:00Z'),
+  })
   assert.deepEqual(await send(message), {
     status: 'ACCEPTED',
     providerMessageId: 'accepted',
@@ -51,18 +52,72 @@ test('SES sends only the approved template variables and distinguishes acceptanc
 })
 
 test('only a definite provider rejection qualifies for an automatic retry', async () => {
-  const rejected = tencentSesSender('fixture-id', 'fixture-key', async () =>
-    Response.json({
-      Response: { RequestId: 'request', Error: { Code: 'LimitExceeded' } },
-    }),
-  )
-  const timeout = tencentSesSender('fixture-id', 'fixture-key', async () => {
-    throw new Error('simulated network failure')
+  const rejected = tencentSesSender('fixture-id', 'fixture-key', {
+    request: async () =>
+      Response.json({
+        Response: { RequestId: 'request', Error: { Code: 'LimitExceeded' } },
+      }),
   })
-  const optimistic = tencentSesSender('fixture-id', 'fixture-key', async () =>
-    Response.json({}),
-  )
+  const timeout = tencentSesSender('fixture-id', 'fixture-key', {
+    request: async () => {
+      throw new Error('simulated network failure')
+    },
+  })
+  const optimistic = tencentSesSender('fixture-id', 'fixture-key', {
+    request: async () => Response.json({}),
+  })
   assert.deepEqual(await rejected(message), { status: 'REJECTED' })
   assert.deepEqual(await timeout(message), { status: 'UNKNOWN' })
   assert.deepEqual(await optimistic(message), { status: 'UNKNOWN' })
+})
+
+test('administrator template IDs opt in independently without mixing old and new variables', async () => {
+  const captured: {
+    Subject: string
+    Template: { TemplateID: number; TemplateData: string }
+  }[] = []
+  const request: typeof fetch = async (_, init) => {
+    captured.push(JSON.parse(String(init?.body)))
+    return Response.json({ Response: { MessageId: 'accepted' } })
+  }
+  const cases = [
+    ['ADMIN_ORDER_PAYMENT_CLAIMED', 239372, 1],
+    ['ADMIN_RENEWAL_PAYMENT_CLAIMED', 239373, 2],
+    ['ADMIN_SUBSCRIPTION_EXPIRY_REMINDER', 239374, 3],
+  ] as const
+  for (const [kind, oldId, syntheticTestId] of cases) {
+    const legacy = { subject: '旧主题', fields: { old_key: '旧变量' } }
+    const adminV13 = {
+      subject: '新主题',
+      fields: { new_key: '', customer_display_name: '备注' },
+    }
+    const candidate = { kind, address: message.address, ...legacy, adminV13 }
+    const sendLegacy = tencentSesSender('fixture-id', 'fixture-key', {
+      request,
+    })
+    const sendNew = tencentSesSender('fixture-id', 'fixture-key', {
+      request,
+      adminTemplates: { [kind]: syntheticTestId },
+    })
+    await sendLegacy(candidate)
+    await sendNew(candidate)
+    await sendNew(message)
+    assert.deepEqual(await sendNew({ ...candidate, adminV13: undefined }), {
+      status: 'REJECTED',
+    })
+    assert.deepEqual(
+      captured
+        .splice(0)
+        .map(({ Subject, Template }) => [
+          Template.TemplateID,
+          Subject,
+          JSON.parse(Template.TemplateData),
+        ]),
+      [
+        [oldId, legacy.subject, legacy.fields],
+        [syntheticTestId, adminV13.subject, adminV13.fields],
+        [239375, message.subject, message.fields],
+      ],
+    )
+  }
 })

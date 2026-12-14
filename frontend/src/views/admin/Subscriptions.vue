@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, toRaw } from 'vue'
+import { computed, onMounted, reactive, ref, toRaw, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, type Customer, type CustomerList } from '../../api/client'
 import { readProducts, type Product } from '../../api/products'
 import {
@@ -16,6 +17,12 @@ import { adminName } from '../../stores/user-name'
 import { money, parsePrice, mask } from '../../stores/format'
 import { businessInput, businessUtc } from '../../stores/business-time'
 import { settings } from '../../stores/settings'
+import { parseSubscriptionId } from '../../router/customer-redirect'
+
+const route = useRoute()
+const router = useRouter()
+const linkError = ref('')
+let openSequence = 0
 
 const result = ref<PageResult<Subscription>>({
   items: [],
@@ -201,24 +208,31 @@ async function openCreate() {
   await choices()
 }
 async function history(eventPage = 1) {
-  if (!selected.value) return
+  const id = selected.value?.id
+  if (!id) return
+  const sequence = openSequence
   try {
-    events.value = await api<PageResult<SubscriptionEvent>>(
-      '/admin/subscriptions/' + selected.value.id + '/events?page=' + eventPage,
+    const result = await api<PageResult<SubscriptionEvent>>(
+      '/admin/subscriptions/' + id + '/events?page=' + eventPage,
     )
+    if (sequence === openSequence) events.value = result
   } catch (e) {
-    formError.value = (e as Error).message
+    if (sequence === openSequence) formError.value = (e as Error).message
   }
 }
 async function open(
-  s: Subscription,
+  id: string,
   action: 'detail' | 'edit' | 'renew' | 'terminate',
+  fromLink = false,
 ) {
+  const sequence = ++openSequence
   formError.value = ''
   busy.value = true
   try {
-    const preview = action === 'renew' ? await previewDirectRenewal(s.id) : null
-    selected.value = preview?.subscription ?? (await loadSubscription(s.id))
+    const preview = action === 'renew' ? await previewDirectRenewal(id) : null
+    const subscription = preview?.subscription ?? (await loadSubscription(id))
+    if (sequence !== openSequence) return
+    selected.value = subscription
     suggestedExpiry.value = preview?.suggestedExpiresAt ?? null
     const current = selected.value
     Object.assign(form, {
@@ -242,11 +256,42 @@ async function open(
       await history()
     }
   } catch (e) {
-    error.value = (e as Error).message
+    if (sequence === openSequence) {
+      const targetError = fromLink ? linkError : error
+      targetError.value = (e as Error).message
+    }
   } finally {
-    busy.value = false
+    if (sequence === openSequence) busy.value = false
   }
 }
+
+function closeDialog(visible: boolean) {
+  if (visible) return
+  mode.value = ''
+  if ('subscriptionId' in route.query) {
+    const query = { ...route.query }
+    delete query.subscriptionId
+    void router.replace({ path: route.path, query })
+  }
+}
+
+watch(
+  () => route.query.subscriptionId,
+  (value, previous) => {
+    linkError.value = ''
+    if (previous !== undefined) {
+      openSequence++
+      mode.value = ''
+      busy.value = false
+    }
+    if (value === undefined) return
+    const id = parseSubscriptionId(value)
+    if (id) void open(id, 'detail', true)
+    else linkError.value = '订阅链接无效'
+  },
+  { immediate: true },
+)
+
 async function submit() {
   if (busy.value) return
   busy.value = true
@@ -345,6 +390,7 @@ onMounted(async () => {
       管理员直接维护订阅，不创建订单、不记录付款、不发送邮件。日期按
       {{ timezone }} 展示和填写，到期时间需人工确认。
     </p>
+    <p v-if="linkError" class="form-error" role="alert">{{ linkError }}</p>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
     <div class="panel">
       <form class="toolbar subscription-filters" @submit.prevent="load(true)">
@@ -458,25 +504,25 @@ onMounted(async () => {
                 }}</small>
               </td>
               <td class="align-right">
-                <ElButton link type="primary" @click="open(s, 'detail')"
+                <ElButton link type="primary" @click="open(s.id, 'detail')"
                   >详情</ElButton
                 ><ElButton
                   v-if="eligible(s)"
                   link
                   type="primary"
-                  @click="open(s, 'edit')"
+                  @click="open(s.id, 'edit')"
                   >编辑</ElButton
                 ><ElButton
                   v-if="eligible(s) && !s.product.archivedAt"
                   link
                   type="primary"
-                  @click="open(s, 'renew')"
+                  @click="open(s.id, 'renew')"
                   >直接续订</ElButton
                 ><ElButton
                   v-if="s.status === 'ACTIVE'"
                   link
                   type="danger"
-                  @click="open(s, 'terminate')"
+                  @click="open(s.id, 'terminate')"
                   >立即取消</ElButton
                 >
               </td>
@@ -507,7 +553,7 @@ onMounted(async () => {
       class="responsive-dialog"
       :close-on-click-modal="!busy"
       :show-close="!busy"
-      @close="mode = ''"
+      @update:model-value="closeDialog"
     >
       <p v-if="formError" role="alert" class="form-error">{{ formError }}</p>
       <template v-if="mode === 'detail' && selected">

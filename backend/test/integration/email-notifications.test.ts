@@ -173,6 +173,10 @@ test('disabled and historical claims stay silent; each new ordinary or renewal c
     )
   }
 
+  await db.user.update({
+    where: { id: f.buyer.id },
+    data: { adminLabel: '客户\r\n备注\u001f甲' },
+  })
   const messages: NotificationMessage[] = []
   const send = emailWorker(db, async (message) => {
     messages.push(message)
@@ -201,6 +205,22 @@ test('disabled and historical claims stay silent; each new ordinary or renewal c
         message.fields.customer_name === '未设置昵称',
     ),
   )
+  for (const message of messages) {
+    const order =
+      message.kind === 'ADMIN_RENEWAL_PAYMENT_CLAIMED' ? renewal : ordinary
+    const title = order === renewal ? '续费订单待核款' : '订单待核款'
+    assert.deepEqual(message.adminV13, {
+      subject: '【隔离验收商店】' + title + ' · ' + order.orderNo,
+      fields: {
+        order_no: order.orderNo,
+        product_type: '订阅商品',
+        customer_display_name: '客户 备注 甲',
+        customer_name: '未设置昵称',
+        registration_email: f.buyer.loginEmail,
+      },
+    })
+    assert(!('customer_display_name' in message.fields))
+  }
   assert.equal(
     (await db.order.findUniqueOrThrow({ where: { id: renewal.id } }))
       .paymentStatus,
@@ -241,10 +261,57 @@ test('expiry window ignores record age; administrators and customers apply separ
   const expired = await renewalFixture(db, new Date(+clock - hour))
   const order = (f: typeof unpaid, extra = {}) =>
     db.order.create({ data: f.orderData(extra) })
-  await order(unpaid, { amountFen: 811 })
-  await order(pending, { paymentStatus: 'PENDING_VERIFICATION' })
-  await order(paid, { paymentStatus: 'PAID', fulfillmentStatus: 'PROCESSING' })
-  await order(zero, {
+  const without = await due()
+  const archivedProfile = await due()
+  await db.user.update({
+    where: { id: archivedProfile.buyer.id },
+    data: {
+      loginEmail: null,
+      status: 'PENDING_ACTIVATION',
+      passwordHash: null,
+      activatedAt: null,
+    },
+  })
+  await db.subscription.update({
+    where: { id: archivedProfile.subscription.id },
+    data: { sourceType: 'SYSTEM' },
+  })
+  const original = await order(unpaid, {
+    kind: 'INITIAL',
+    subscriptionId: null,
+    renewalDeadlineAt: null,
+    internalNote: '仅订单内部可见',
+    formData: { fixture: '仅订单表单可见' },
+  })
+  await db.subscription.update({
+    where: { id: unpaid.subscription.id },
+    data: {
+      sourceType: 'ORDER',
+      sourceOrderId: original.id,
+      note: '仅订阅内部可见',
+      formData: { fixture: '仅订阅表单可见' },
+    },
+  })
+  await order(unpaid, { fulfillmentStatus: 'COMPLETED' })
+  await order(unpaid, { fulfillmentStatus: 'COMPLETED' })
+  await order(without, { fulfillmentStatus: 'EXPIRED' })
+  await order(without, { fulfillmentStatus: 'CANCELLED', cancelledAt: clock })
+  await db.subscription.update({
+    where: { id: pending.subscription.id },
+    data: { userId: unpaid.buyer.id, productId: unpaid.product.id },
+  })
+  const unpaidOrder = await order(unpaid, { amountFen: 811 })
+  const pendingOrder = await order(pending, {
+    userId: unpaid.buyer.id,
+    createdByUserId: unpaid.buyer.id,
+    productId: unpaid.product.id,
+    paymentStatus: 'PENDING_VERIFICATION',
+  })
+  const paidOrder = await order(paid, {
+    paymentStatus: 'PAID',
+    fulfillmentStatus: 'PROCESSING',
+  })
+  const zeroOrder = await order(zero, {
     paymentStatus: 'NOT_REQUIRED',
     fulfillmentStatus: 'PROCESSING',
     amountFen: 0,
@@ -264,7 +331,15 @@ test('expiry window ignores record age; administrators and customers apply separ
   })
   await db.user.update({
     where: { id: unpaid.buyer.id },
-    data: { notificationEmail: 'preferred-customer@example.test' },
+    data: {
+      notificationEmail: 'preferred-customer@example.test',
+      adminLabel: '内部标记',
+      username: '客户昵称',
+    },
+  })
+  await db.user.update({
+    where: { id: paid.buyer.id },
+    data: { username: '缺备注昵称' },
   })
   const count = (
     f: typeof unpaid,
@@ -280,7 +355,7 @@ test('expiry window ignores record age; administrators and customers apply separ
   const admins = await db.user.count({
     where: { role: 'ADMIN', status: 'ACTIVE' },
   })
-  for (const f of [unpaid, pending, paid, zero])
+  for (const f of [unpaid, pending, paid, zero, without, archivedProfile])
     assert.equal(await count(f, 'ADMIN_SUBSCRIPTION_EXPIRY_REMINDER'), admins)
   for (const f of [renewed, outside, expired])
     assert.equal(
@@ -302,21 +377,76 @@ test('expiry window ignores record age; administrators and customers apply separ
     (message) => message.fields.subscription_id === unpaid.subscription.id,
   )
   assert.equal(customer?.address, 'preferred-customer@example.test')
-  assert.deepEqual(
-    Object.keys(customer?.fields ?? {}).sort(),
-    [
-      'product_name',
-      'renewal_period',
-      'renewal_amount',
-      'subscription_id',
-    ].sort(),
+  assert.equal(customer?.subject, '【隔离验收商店】订阅续费提醒')
+  assert.equal(customer?.adminV13, undefined)
+  assert.deepEqual(customer?.fields, {
+    product_name: unpaid.subscription.productNameSnapshot,
+    renewal_period: unpaid.subscription.termSnapshot,
+    renewal_amount: '8.11',
+    subscription_id: unpaid.subscription.id,
+  })
+  const expiry = (fixture: typeof unpaid) => {
+    const message = messages.find(
+      (m) => m.adminV13?.fields.subscription_id === fixture.subscription.id,
+    )
+    assert(message?.adminV13)
+    return { legacy: message.fields, ...message.adminV13 }
+  }
+  const first = expiry(unpaid)
+  assert.equal(first.legacy.customer_email, 'preferred-customer@example.test')
+  assert.equal(first.subject, '【隔离验收商店】订阅即将到期 · 内部标记')
+  assert.match(first.fields.expires_at, /Asia\/Shanghai/)
+  assert.deepEqual(first.fields, {
+    customer_display_name: '内部标记',
+    customer_name: '客户昵称',
+    registration_email: unpaid.buyer.loginEmail,
+    source_order_no: original.orderNo,
+    product_name: unpaid.subscription.productNameSnapshot,
+    subscription_period: unpaid.subscription.termSnapshot,
+    expires_at: first.legacy.expires_at,
+    renewal_status: '待付款',
+    renewal_order_line: '\n续费订单号　' + unpaidOrder.orderNo,
+    subscription_id: unpaid.subscription.id,
+  })
+  for (const [fixture, status, orderNo] of [
+    [pending, '待核款', pendingOrder.orderNo],
+    [paid, '待履约', paidOrder.orderNo],
+    [zero, '待履约', zeroOrder.orderNo],
+    [without, '暂无有效续费单', ''],
+    [archivedProfile, '暂无有效续费单', ''],
+  ] as const) {
+    const { fields } = expiry(fixture)
+    assert.equal(
+      fields.source_order_no,
+      fixture === archivedProfile ? '—' : '手动创建',
+    )
+    assert.equal(fields.renewal_status, status)
+    assert.equal(
+      fields.renewal_order_line,
+      orderNo ? '\n续费订单号　' + orderNo : '',
+    )
+  }
+  assert.equal(
+    expiry(pending).fields.registration_email,
+    unpaid.buyer.loginEmail,
   )
-  assert.equal(customer?.fields.renewal_amount, '8.11')
-  assert(
-    messages.some((message) =>
-      message.fields.expires_at?.includes('Asia/Shanghai'),
-    ),
+  assert.equal(expiry(paid).fields.customer_display_name, '缺备注昵称')
+  assert.equal(
+    expiry(zero).fields.customer_display_name,
+    zero.buyer.loginEmail?.split('@')[0],
   )
+  assert.equal(
+    expiry(archivedProfile).fields.customer_display_name,
+    '档案 ' + archivedProfile.buyer.id.slice(0, 8),
+  )
+  assert.equal(expiry(archivedProfile).fields.registration_email, '—')
+  for (const privateText of [
+    '仅订单内部可见',
+    '仅订阅内部可见',
+    '仅订单表单可见',
+    '仅订阅表单可见',
+  ])
+    assert(!JSON.stringify(messages).includes(privateText))
 })
 
 test('a failed payment verification restores the same deferred reminder and sends it only once', async () => {
