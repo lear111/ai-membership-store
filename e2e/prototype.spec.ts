@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { emptyDashboard } from './dashboard-fixture.ts'
 test.beforeEach(async ({ page }) => {
   page.on('pageerror', (error) => {
     throw error
@@ -21,6 +22,8 @@ test.beforeEach(async ({ page }) => {
           },
         },
       })
+    if (path === '/api/v1/admin/dashboard')
+      return route.fulfill({ json: emptyDashboard })
     if (path === '/api/v1/storefront/config')
       return route.fulfill({ json: { storeName: 'Prototype store' } })
     if (path === '/api/v1/admin/settings')
@@ -102,20 +105,20 @@ test('all ten pages navigate and responsive layouts fit', async ({
     info.project.name.startsWith('mobile') ? 'row' : 'column',
   )
 })
-test('Mock overview retains independent waiting-fulfillment metric', async ({
+test('empty dashboard links to the fulfillment queue without demo actions', async ({
   page,
 }) => {
   await page.goto('/admin')
-  await expect(
-    page.getByRole('alert').filter({ hasText: '演示数据' }),
-  ).toBeVisible()
-  await expect(
-    page
-      .locator('.metric-card')
-      .filter({ hasText: '待发货订单' })
-      .locator('strong'),
-  ).toHaveText('2')
-  await page.goto('/admin/orders')
+  await expect(page.getByText('暂无订单', { exact: true })).toBeVisible()
+  await expect(page.getByText(/演示数据|Mock 演示|仅限本机/)).toHaveCount(0)
+  const queue = page.getByRole('link', { name: /待履约/ })
+  await expect(queue.locator('strong')).toHaveText('0')
+  await queue.click()
+  await expect(page).toHaveURL('/admin/orders?queue=PROCESSING')
+  await expect(page.getByRole('button', { name: '待履约' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
   await expect(page.getByText('暂无符合条件的订单')).toBeVisible()
   await expect(
     page.getByRole('button', { name: '新建订单', exact: true }),

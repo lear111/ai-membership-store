@@ -90,6 +90,17 @@ export function orderDeadline(
   }
 }
 
+export function currentFulfillment(
+  order: Pick<CustomerOrder, 'renewalDeadlineAt' | 'fulfillmentStatus'>,
+  now: Date,
+) {
+  return order.renewalDeadlineAt &&
+    now >= order.renewalDeadlineAt &&
+    !['CANCELLED', 'COMPLETED'].includes(order.fulfillmentStatus)
+    ? ('EXPIRED' as const)
+    : order.fulfillmentStatus
+}
+
 function orderDto(order: CustomerOrder, now: Date) {
   return {
     ...orderDeadline(order, now),
@@ -115,12 +126,7 @@ function orderDto(order: CustomerOrder, now: Date) {
     contactEmailSnapshot: order.contactEmailSnapshot,
     targetIdentifier: order.targetIdentifier,
     paymentStatus: order.paymentStatus,
-    fulfillmentStatus:
-      order.renewalDeadlineAt &&
-      now >= order.renewalDeadlineAt &&
-      !['CANCELLED', 'COMPLETED'].includes(order.fulfillmentStatus)
-        ? ('EXPIRED' as const)
-        : order.fulfillmentStatus,
+    fulfillmentStatus: currentFulfillment(order, now),
     createdAt: order.createdAt,
     paidAt: order.paidAt,
     paymentConfirmedAt: order.paymentConfirmedAt,

@@ -4,11 +4,13 @@
 
 Start with the [project status index](00-project-status.md) for the current implemented features, remaining work and merged PRs. This file preserves milestone scope, decisions, acceptance criteria and historical validation results. A completed milestone's exclusions describe that delivery only and do not disable features added later. Recorded test results do not represent a new test run.
 
-The storefront has progressed through the merged T24 additions, including registration, ADMIN self-purchase, customer subscription reads, WeChat payment claims, storefront redesign and product covers. The operating overview remains Mock. Order-based renewal remains future work; the earlier ADMIN direct-renewal API is retained in compatibility mode. Production design is merged, but the currently deployed revision, applied migrations and server state were not inspected for this documentation update.
+The storefront includes registration, ADMIN self-purchase, customer subscriptions, WeChat payment claims, product covers, renewal orders and email notifications. The [subscription operations release](42-subscription-operations.md) replaces the ADMIN overview with live data and adds order queues, expiry filters, private follow-up and notification history.
 
-## Current priority — T28.1 on-demand renewal order foundation
+## Current scope — subscription operations
 
-Owner-approved scope: [T28.1 renewal order creation and timeout](39-renewal-order-creation-timeout.md), D113–D116. First review the current CHECK/Trigger/migration incompatibility and propose the minimum additive change; await approval before implementing the conflicting schema change. Then implement internal creation/reuse and the existing 24-hour timeout mechanism with isolated regression tests. Full renewal price/period/eligibility, payment/fulfillment, UI and production release await separate decisions. This is a design record, not implementation evidence.
+**Administrator email rollout.** The existing approved templates remain supported. The separate opt-in administrator body templates in PR #68 require approval and a trial before configuration. Customer mail stays unchanged.
+
+The [T28.1 internal order service](39-renewal-order-creation-timeout.md) merged in PR #62. PR #64 added internal quoting and reconfirmation. [PR #65](https://github.com/lear111/ai-membership-store/pull/65) merged the deadline, expired state, admin expiry guard and billing eligibility foundation (D130–D135). [PR #66](https://github.com/lear111/ai-membership-store/pull/66) connects customer checkout to payment, fulfillment, expiry reconciliation and refunds. A successful fulfillment records use of the current billing cycle. [PR #67](https://github.com/lear111/ai-membership-store/pull/67) merges the editable expiry preview for administrator direct renewal and the four administrator and customer email notifications, including D127. Production deployed this release and migration 18 on 2026-12-03. Production email notifications were enabled after all four templates passed test delivery. [Email notification design](41-order-subscription-email-notifications.md). [Approved rules and acceptance cases](40-customer-subscription-renewal-flow.md)
 
 ## Historical release — T27 batch release of T25 and T26
 

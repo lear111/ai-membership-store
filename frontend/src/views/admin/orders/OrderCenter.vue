@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { adminName } from '../../../stores/user-name'
 import { ElTag } from 'element-plus'
-import { onMounted, ref } from 'vue'
+import { ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { parseRecordId } from '../../../router/customer-redirect'
 import { readOrders, type AdminOrder } from '../../../api/orders'
 import { formatOrderNumber, money, mask } from '../../../stores/format'
 import { settings } from '../../../stores/settings'
@@ -13,6 +15,10 @@ import {
 } from './state'
 import OrderDetail from './OrderDetail.vue'
 import OrderForm from './OrderForm.vue'
+const route = useRoute()
+const router = useRouter()
+const invalidLink = ref(false)
+const queues = ['PENDING_VERIFICATION', 'PROCESSING', 'REFUND_PENDING']
 const rows = ref<AdminOrder[]>([]),
   total = ref(0),
   page = ref(1),
@@ -33,6 +39,7 @@ const tabs = [
   { value: 'UNPAID', label: '待付款' },
   { value: 'PENDING_VERIFICATION', label: '待核实付款' },
   { value: 'PROCESSING', label: '待履约' },
+  { value: 'REFUND_PENDING', label: '待退款' },
   { value: 'COMPLETED', label: '已完成' },
   { value: 'EXPIRED', label: '已到期，待核对' },
   { value: 'CANCELLED', label: '已取消' },
@@ -51,6 +58,7 @@ async function load(reset = false) {
     sort: sort.value,
   })
   for (const [key, value] of Object.entries({
+    queue: queues.includes(tab.value) ? tab.value : '',
     productType: productType.value,
     kind: kind.value,
     paymentStatus: paymentStatus.value,
@@ -72,24 +80,66 @@ async function load(reset = false) {
     if (current === sequence) loading.value = false
   }
 }
-function chooseTab(value: string) {
+function applyTab(value: string) {
   tab.value = value
   paymentStatus.value = ''
   fulfillmentStatus.value = ''
-  if (['UNPAID', 'PENDING_VERIFICATION', 'REFUNDED'].includes(value))
+  if (
+    ['UNPAID', 'PENDING_VERIFICATION', 'REFUND_PENDING', 'REFUNDED'].includes(
+      value,
+    )
+  )
     paymentStatus.value = value
   if (['PROCESSING', 'COMPLETED', 'CANCELLED', 'EXPIRED'].includes(value))
     fulfillmentStatus.value = value
   void load(true)
+}
+function syncQueue() {
+  const queue = queues.includes(tab.value) ? tab.value : undefined
+  void router.replace({ query: { ...route.query, queue } })
+}
+function chooseTab(value: string) {
+  applyTab(value)
+  syncQueue()
+}
+function filterChanged() {
+  tab.value = 'ALL'
+  syncQueue()
+}
+function closeDetail() {
+  selected.value = ''
+  if (route.query.orderId !== undefined)
+    void router.replace({ query: { ...route.query, orderId: undefined } })
 }
 function saved(order: AdminOrder) {
   creating.value = false
   selected.value = order.id
   void load(true)
 }
-onMounted(() => {
-  void load()
-})
+watch(
+  () => route.query.queue,
+  (queue, previous) => {
+    if (queue === tab.value && queues.includes(tab.value)) return
+    if (
+      queue === undefined &&
+      previous !== undefined &&
+      !queues.includes(tab.value)
+    )
+      return
+    applyTab(
+      typeof queue === 'string' && queues.includes(queue) ? queue : 'ALL',
+    )
+  },
+  { immediate: true },
+)
+watch(
+  () => route.query.orderId,
+  (id) => {
+    selected.value = parseRecordId(id) ?? ''
+    invalidLink.value = id !== undefined && !selected.value
+  },
+  { immediate: true },
+)
 </script>
 <template>
   <section class="order-center">
@@ -97,10 +147,13 @@ onMounted(() => {
       <div>
         <span class="eyebrow">ORDERS</span>
         <h1>订单管理</h1>
-        <p class="muted">本地订单与人工操作记录 · 不进行资金转移</p>
+        <p class="muted">管理订单与人工操作记录 · 不进行资金转移</p>
       </div>
       <ElButton type="primary" @click="creating = true">新建订单</ElButton>
     </div>
+    <p v-if="invalidLink" class="form-error" role="alert">
+      订单链接无效，请核对订单编号或在下方搜索。
+    </p>
     <div class="panel">
       <div class="filter-row order-tabs" role="group" aria-label="订单状态">
         <button
@@ -145,7 +198,7 @@ onMounted(() => {
           aria-label="付款状态筛选"
           placeholder="全部付款状态"
           clearable
-          @change="tab = 'ALL'"
+          @change="filterChanged"
           ><ElOption
             v-for="(label, value) in paymentLabels"
             :key="value"
@@ -157,7 +210,7 @@ onMounted(() => {
           aria-label="履约状态筛选"
           placeholder="全部履约状态"
           clearable
-          @change="tab = 'ALL'"
+          @change="filterChanged"
           ><ElOption
             v-for="(label, value) in fulfillmentLabels"
             :key="value"
@@ -237,7 +290,7 @@ onMounted(() => {
       v-if="selected"
       :key="selected"
       :id="selected"
-      @close="selected = ''"
+      @close="closeDetail"
       @changed="load()"
     />
     <OrderForm v-if="creating" @close="creating = false" @saved="saved" />

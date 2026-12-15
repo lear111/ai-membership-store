@@ -1,0 +1,16 @@
+export const emptyDashboard = {
+  asOf: '2026-12-13T10:00:00.000Z',
+  timezone: 'Asia/Shanghai',
+  todayFen: 0,
+  monthFen: 0,
+  totalOrders: 0,
+  activeSubscriptions: 0,
+  expiredSubscriptions: 0,
+  verification: 0,
+  fulfillment: 0,
+  refunds: 0,
+  next24h: 0,
+  next48h: 0,
+  next7d: 0,
+  recentOrders: [],
+}

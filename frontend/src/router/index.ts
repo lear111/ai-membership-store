@@ -85,6 +85,10 @@ export const router = createRouter({
         },
         { path: 'users', component: () => import('../views/admin/Users.vue') },
         {
+          path: 'notifications',
+          component: () => import('../views/admin/Notifications.vue'),
+        },
+        {
           path: 'settings',
           component: () => import('../views/admin/Settings.vue'),
         },

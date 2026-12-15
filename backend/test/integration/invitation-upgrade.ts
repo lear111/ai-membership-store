@@ -10,6 +10,7 @@ import { authService } from '../../src/modules/auth/service.ts'
 import { newToken, tokenHash } from '../../src/modules/auth/security.ts'
 import { buildOrderSnapshot } from '../../src/modules/orders/revisions.ts'
 import { businessSnapshot } from './order-source-support.ts'
+import { legacySubscription } from './legacy-subscription.ts'
 import { activeCredentials, integrationEnvironment } from './support.ts'
 
 const env = integrationEnvironment()
@@ -109,20 +110,18 @@ async function prepare() {
       snapshotJson: buildOrderSnapshot(order),
     },
   })
-  await db.subscription.create({
-    data: {
-      userId: pending.id,
-      productId: product.id,
-      createdByAdminId: admin.id,
-      sourceType: 'ADMIN',
-      startedAt: new Date(),
-      expiresAt: new Date(Date.now() + 86400000),
-      renewalPriceFen: 100,
-      productNameSnapshot: product.name,
-      productTypeSnapshot: product.type,
-      termSnapshot: product.termLabel,
-      priceSnapshotFen: product.priceFen,
-    },
+  await legacySubscription(db, {
+    userId: pending.id,
+    productId: product.id,
+    createdByAdminId: admin.id,
+    sourceType: 'ADMIN',
+    startedAt: new Date(),
+    expiresAt: new Date(Date.now() + 86400000),
+    renewalPriceFen: 100,
+    productNameSnapshot: product.name,
+    productTypeSnapshot: product.type,
+    termSnapshot: product.termLabel,
+    priceSnapshotFen: product.priceFen,
   })
   const invitationToken = newToken()
   await db.invitationToken.create({
@@ -160,7 +159,7 @@ async function verify() {
   const [history] = await db.$queryRaw<{ count: bigint }[]>`
     SELECT COUNT(*) AS count FROM _prisma_migrations
     WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`
-  assert.equal(Number(history.count), 15)
+  assert.equal(Number(history.count), 19)
 
   const valid = {
     loginEmail: 'new@example.test',

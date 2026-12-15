@@ -36,9 +36,12 @@ async function submit() {
       (user.role === 'ADMIN' &&
         target.startsWith('/admin') &&
         !target.startsWith('/admin/login'))
-    await router.replace(
-      allowed ? target : user.role === 'ADMIN' ? '/admin/users' : '/profile',
-    )
+    const fallback = props.admin
+      ? '/admin'
+      : user.role === 'ADMIN'
+        ? '/admin/users'
+        : '/profile'
+    await router.replace(allowed ? target : fallback)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '登录失败'
   } finally {

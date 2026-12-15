@@ -346,6 +346,13 @@ model OrderEvent {
   @@index([orderId, createdAt])
 }
 
+enum FollowUpStatus {
+  PENDING
+  CONTACTED
+  DECLINED
+  INTERESTED
+}
+
 model Subscription {
   id                         String              @id @default(uuid()) @db.VarChar(36)
   userId                     String              @db.VarChar(36)
@@ -372,6 +379,8 @@ model Subscription {
   formSchemaSnapshot         Json                @default("{\"version\":1,\"fields\":[]}")
   formData                   Json                @default("{}")
   note                       String?             @db.VarChar(2000)
+  adminAlias                 String?             @db.VarChar(80)
+  followUpStatus             FollowUpStatus      @default(PENDING)
   terminatedAt               DateTime?           @db.DateTime(3)
   terminationReason          String?             @db.VarChar(500)
   version                    Int                 @default(1)
@@ -453,6 +462,7 @@ enum EmailNotificationKind {
   ADMIN_RENEWAL_PAYMENT_CLAIMED
   ADMIN_SUBSCRIPTION_EXPIRY_REMINDER
   CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER
+  ADMIN_SUBSCRIPTION_EXPIRY_URGENT
 }
 
 enum EmailNotificationStatus {
@@ -468,6 +478,7 @@ model EmailNotification {
   id                String                  @id @default(uuid()) @db.VarChar(36)
   kind              EmailNotificationKind
   referenceId       String                  @db.VarChar(36)
+  relatedOrderId    String?                 @db.VarChar(36)
   cycle             String                  @default("") @db.VarChar(64)
   recipientId       String                  @db.VarChar(36)
   status            EmailNotificationStatus @default(PENDING)

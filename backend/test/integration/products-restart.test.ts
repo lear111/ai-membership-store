@@ -128,7 +128,7 @@ async function verifyApiRestart() {
     }
   }
 }
-test('real MySQL/API restarts retain products, settings, subscriptions, idempotent responses and all twelve business tables', async () => {
+test('real MySQL/API restarts retain products, settings, subscriptions, idempotent responses and all fourteen business tables', async () => {
   const db = createDatabase(integrationEnvironment().DATABASE_URL)
   try {
     const p = await db.product.findUniqueOrThrow({
@@ -152,7 +152,7 @@ test('real MySQL/API restarts retain products, settings, subscriptions, idempote
     const tables = await db.$queryRaw<
       { count: bigint }[]
     >`SELECT COUNT(*) AS count FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME <> '_prisma_migrations'`
-    assert.equal(Number(tables[0]!.count), 13)
+    assert.equal(Number(tables[0]!.count), 14)
     await verifyApiRestart()
   } finally {
     await db.$disconnect()

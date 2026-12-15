@@ -10,6 +10,11 @@ import { transaction } from '../../db/transaction.ts'
 import { productFormSchema } from '../../contracts/product-form.ts'
 import { parseFormData } from '../../contracts/form-data.ts'
 import { adminUserSelect } from '../users/service.ts'
+import {
+  adminRelations,
+  adminSubscriptions,
+  subscriptionFilter,
+} from './admin-read.ts'
 import { mutation } from './idempotency.ts'
 import type * as schemas from './schemas.ts'
 
@@ -21,10 +26,6 @@ const conflict = () =>
     'SUBSCRIPTION_CONFLICT',
     '订阅版本已变化、已到期或已终止，请刷新后重试',
   )
-const relations = {
-  user: { select: adminUserSelect },
-  product: { select: { id: true, archivedAt: true } },
-} as const
 async function clock(tx: Tx) {
   const rows = await tx.$queryRaw<
     { now: Date }[]
@@ -42,6 +43,8 @@ function history(s: Subscription): Prisma.InputJsonObject {
     startedAt: s.startedAt.toISOString(),
     expiresAt: s.expiresAt.toISOString(),
     renewalPriceFen: s.renewalPriceFen,
+    adminAlias: s.adminAlias === null ? null : '[REDACTED]',
+    followUpStatus: s.followUpStatus,
     status: s.status,
     version: s.version,
     terminatedAt: s.terminatedAt?.toISOString() ?? null,
@@ -114,65 +117,47 @@ async function manualExpiry(tx: Tx, before: Subscription, end: Date) {
     earlyRenewalUsed=false, earlyRenewedPeriodStartAt=NULL,earlyRenewalOrderId=NULL,`
 }
 
-export function subscriptionService(db: PrismaClient) {
+export function subscriptionService(
+  db: PrismaClient,
+  remindersEnabled = false,
+) {
   return {
     async list(input: z.output<typeof schemas.listSubscriptions>) {
-      const now = await clock(db)
-      const expiry =
-        input.expiry === 'UPCOMING'
-          ? { gt: now, lte: new Date(now.getTime() + 7 * 86400000) }
-          : input.expiry === 'EXPIRED'
-            ? { lte: now }
-            : undefined
-      const where: Prisma.SubscriptionWhereInput = {
-        userId: input.userId,
-        productId: input.productId,
-        status: input.status,
-        sourceType: input.sourceType,
-        AND: [
-          { expiresAt: expiry },
-          { expiresAt: { gte: input.from, lte: input.to } },
-          {
-            OR: [
-              { productNameSnapshot: { contains: input.search } },
-              {
-                user: {
-                  OR: [
-                    { username: { contains: input.search } },
-                    { adminLabel: { contains: input.search } },
-                    { loginEmail: { contains: input.search } },
-                  ],
-                },
-              },
-            ],
-          },
-        ],
-      }
-      const [items, total] = await db.$transaction([
-        db.subscription.findMany({
+      return db.$transaction(async (tx) => {
+        const now = await clock(tx)
+        const { where, orderBy } = subscriptionFilter(input, now)
+        const rows = await tx.subscription.findMany({
           where,
-          include: relations,
-          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+          include: adminRelations(now),
+          orderBy,
           skip: (input.page - 1) * input.pageSize,
           take: input.pageSize,
-        }),
-        db.subscription.count({ where }),
-      ])
-      return {
-        items,
-        total,
-        page: input.page,
-        pageSize: input.pageSize,
-        serverNow: now,
-      }
+        })
+        return {
+          items: await adminSubscriptions(tx, rows, now, remindersEnabled),
+          total: await tx.subscription.count({ where }),
+          page: input.page,
+          pageSize: input.pageSize,
+          serverNow: now,
+        }
+      })
     },
     async detail(id: string) {
-      const subscription = await db.subscription.findUnique({
-        where: { id },
-        include: relations,
+      return db.$transaction(async (tx) => {
+        const now = await clock(tx)
+        const subscription = await tx.subscription.findUnique({
+          where: { id },
+          include: adminRelations(now),
+        })
+        if (!subscription) throw missing()
+        const [item] = await adminSubscriptions(
+          tx,
+          [subscription],
+          now,
+          remindersEnabled,
+        )
+        return item!
       })
-      if (!subscription) throw missing()
-      return subscription
     },
     async events(id: string, input: z.output<typeof schemas.listEvents>) {
       if (
@@ -323,6 +308,60 @@ export function subscriptionService(db: PrismaClient) {
         },
       )
     },
+    followUp(
+      id: string,
+      input: z.output<typeof schemas.followUp>,
+      actorId: string,
+      requestId: string,
+      key?: string,
+    ) {
+      return mutation(
+        db,
+        actorId,
+        key,
+        'subscriptions:' + id + ':follow-up',
+        input,
+        async (tx) => {
+          const before = await current(tx, id, input.version)
+          const alias =
+            input.adminAlias === undefined
+              ? before.adminAlias
+              : input.adminAlias
+          const status = input.followUpStatus ?? before.followUpStatus
+          const changes = []
+          if (alias !== before.adminAlias) changes.push('订阅别名')
+          if (status !== before.followUpStatus) changes.push('跟进状态')
+          if (!changes.length)
+            throw new ApiError(400, 'INVALID_INPUT', '请修改订阅别名或跟进状态')
+          // 只更新本订阅的管理信息。已有续费单仍可继续按原版本付款和履约。
+          const changed = await tx.$executeRaw`UPDATE Subscription SET
+            adminAlias = ${alias}, followUpStatus = ${status},
+            version = version + 1, updatedAt = UTC_TIMESTAMP(3)
+            WHERE id = ${id} AND version = ${input.version} AND status = 'ACTIVE'
+            AND expiresAt > UTC_TIMESTAMP(3)`
+          if (changed !== 1) throw conflict()
+          const after = await tx.subscription.findUniqueOrThrow({
+            where: { id },
+          })
+          await record(
+            tx,
+            before,
+            after,
+            ['UPDATED'],
+            actorId,
+            '更新' + changes.join('和'),
+            requestId,
+          )
+          return {
+            subscription: {
+              id,
+              version: after.version,
+              followUpStatus: after.followUpStatus,
+            },
+          }
+        },
+      )
+    },
     renew(
       id: string,
       input: z.output<typeof schemas.renewSubscription>,
@@ -356,6 +395,7 @@ export function subscriptionService(db: PrismaClient) {
             )
           const changed =
             await tx.$executeRaw`UPDATE Subscription SET expiresAt = ${input.newExpiresAt}, ${await manualExpiry(tx, before, input.newExpiresAt)}
+          followUpStatus = 'PENDING',
           renewalPriceFen = ${input.renewalPriceFen ?? before.renewalPriceFen},
           version = version + 1, updatedAt = UTC_TIMESTAMP(3)
           WHERE id = ${id} AND version = ${input.version} AND status = 'ACTIVE'

@@ -113,7 +113,8 @@ def release_migrations(directory):
 def migration_checksums(scripts):
     # A historical restore uses the operations archive for that backup's release.
     t25 = "20261124000000_customer_invitation_registration"
-    additions = [t25, "20261201000000_customer_renewal_order_creator", RENEWAL_LIFECYCLE_MIGRATION, EMAIL_NOTIFICATIONS_MIGRATION]
+    additions = [t25, "20261201000000_customer_renewal_order_creator", RENEWAL_LIFECYCLE_MIGRATION,
+                 EMAIL_NOTIFICATIONS_MIGRATION, "20261215010000_subscription_operations"]
     present = [name for name in additions if name in scripts]
     if present != additions[:len(present)] or len(scripts) != 14 + len(present):
         raise Failure("OPERATIONS_MIGRATIONS_MISSING")

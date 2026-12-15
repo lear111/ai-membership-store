@@ -4,28 +4,18 @@ import {
   Package,
   ReceiptText,
   CalendarDays,
+  Mail,
   UsersRound,
   Settings2,
   ArrowUpRight,
-  FlaskConical,
 } from '@lucide/vue'
 import Brand from '../components/Brand.vue'
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { settings } from '../stores/settings'
-import { useRoute, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { auth } from '../stores/auth'
-const route = useRoute()
 const router = useRouter()
 const logoutError = ref('')
-const persistentPage = computed(() =>
-  [
-    '/admin/orders',
-    '/admin/users',
-    '/admin/products',
-    '/admin/settings',
-    '/admin/subscriptions',
-  ].includes(route.path),
-)
 onMounted(() => {
   void settings.load().catch(() => {})
 })
@@ -34,7 +24,7 @@ async function logout() {
     await auth.logout()
     await router.replace('/admin/login')
   } catch {
-    logoutError.value = '退出失败，请检查本地 API 后重试'
+    logoutError.value = '退出失败，请检查网络后重试'
   }
 }
 const nav = [
@@ -42,6 +32,7 @@ const nav = [
   { path: '/admin/products', text: '商品管理', icon: Package },
   { path: '/admin/orders', text: '订单管理', icon: ReceiptText },
   { path: '/admin/subscriptions', text: '订阅管理', icon: CalendarDays },
+  { path: '/admin/notifications', text: '邮件记录', icon: Mail },
   { path: '/admin/users', text: '用户管理', icon: UsersRound },
   { path: '/admin/settings', text: '系统设置', icon: Settings2 },
 ]
@@ -73,26 +64,14 @@ const nav = [
           }}</span></RouterLink
         >
       </nav>
-      <div class="sidebar-bottom">
-        <span class="online-dot"></span> 本地运行环境
-        <small>阶段 2 · 仅限本机</small>
-      </div>
     </aside>
     <main class="admin-main">
-      <div class="demo-notice">
-        <FlaskConical :size="15" /><span>{{
-          persistentPage
-            ? '当前页面保存至本地数据库 · 不发送邮件'
-            : '经营概览仍为 Mock 演示'
-        }}</span
-        ><span class="demo-pill">{{ persistentPage ? 'LOCAL' : 'MOCK' }}</span>
-      </div>
       <p v-if="logoutError" class="form-error" role="alert">
         {{ logoutError }}
       </p>
       <RouterView />
       <footer class="page-footer">
-        统一管理控制台 <span>·</span> 仅限本机访问
+        统一管理控制台 <span>·</span> {{ settings.state.value.timezone }}
       </footer>
     </main>
   </div>

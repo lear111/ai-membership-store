@@ -167,6 +167,7 @@ async function subscriptionUpdate(
       earlyRenewalUsed: true,
       earlyRenewedPeriodStartAt: periodStart,
       earlyRenewalOrderId: order.id,
+      followUpStatus: 'PENDING',
       version: { increment: 1 },
       updatedAt: now,
     },
@@ -184,11 +185,13 @@ async function subscriptionUpdate(
       newExpiresAt,
       beforeJson: {
         version: sub.version,
+        followUpStatus: sub.followUpStatus,
         status: sub.status,
         expiresAt: expiresAt.toISOString(),
       },
       afterJson: {
         version: updated.version,
+        followUpStatus: updated.followUpStatus,
         status: updated.status,
         expiresAt: newExpiresAt.toISOString(),
         earlyRenewalOrderId: order.id,

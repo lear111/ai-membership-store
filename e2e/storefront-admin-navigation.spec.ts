@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { emptyDashboard } from './dashboard-fixture.ts'
 import type { Account } from '../frontend/src/api/client.ts'
 
 type Role = Account['role']
@@ -40,6 +41,8 @@ async function stubSession(page: Page, initial: Role | null = null) {
             },
           },
         })
+      case '/api/v1/admin/dashboard':
+        return route.fulfill({ json: emptyDashboard })
       case '/api/v1/admin/users':
       case '/api/v1/catalog/products':
         return route.fulfill({

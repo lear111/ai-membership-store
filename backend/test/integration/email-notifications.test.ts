@@ -18,6 +18,10 @@ import {
   queueExpiryReminders,
 } from '../../src/modules/notifications/service.ts'
 import type { NotificationMessage } from '../../src/modules/notifications/tencent-ses.ts'
+import {
+  notificationRecords,
+  notificationQuery,
+} from '../../src/modules/notifications/records.ts'
 import { activeCredentials, integrationEnvironment } from './support.ts'
 import { renewalFixture } from './renewal-fixture.ts'
 
@@ -288,6 +292,7 @@ test('expiry window ignores record age; administrators and customers apply separ
     data: {
       sourceType: 'ORDER',
       sourceOrderId: original.id,
+      adminAlias: '邮箱\r\n甲',
       note: '仅订阅内部可见',
       formData: { fixture: '仅订阅表单可见' },
     },
@@ -394,7 +399,33 @@ test('expiry window ignores record age; administrators and customers apply separ
   }
   const first = expiry(unpaid)
   assert.equal(first.legacy.customer_email, 'preferred-customer@example.test')
-  assert.equal(first.subject, '【隔离验收商店】订阅即将到期 · 内部标记')
+  assert.equal(
+    first.subject,
+    '【隔离验收商店】订阅即将到期 · 内部标记 · 邮箱 甲',
+  )
+  const ordinary = messages.find(
+    (m) => m.adminV13?.fields.subscription_id === unpaid.subscription.id,
+  )
+  assert.equal(
+    ordinary?.subject,
+    first.subject +
+      ' · 原单 ' +
+      original.orderNo +
+      ' · 续费待付款 ' +
+      unpaidOrder.orderNo,
+  )
+  assert(!JSON.stringify(customer).includes('邮箱'))
+  const related = await notificationRecords(
+    db,
+    notificationQuery.parse({ orderNo: original.orderNo }),
+  )
+  assert.equal(related.total, admins + 1)
+  assert(
+    related.items.every(
+      (row) =>
+        row.renewal?.id === unpaidOrder.id && row.order?.id === original.id,
+    ),
+  )
   assert.match(first.fields.expires_at, /Asia\/Shanghai/)
   assert.deepEqual(first.fields, {
     customer_display_name: '内部标记',
@@ -654,6 +685,19 @@ test('direct renewal preview is administrator-only, read-only and preserves the 
     '/api/v1/admin/subscriptions/' +
     f.subscription.id
   try {
+    const records = new URL('/api/v1/admin/notifications', base)
+    assert.equal((await fetch(records)).status, 401)
+    assert.equal(
+      (await fetch(records, { headers: { cookie: customerCookie } })).status,
+      403,
+    )
+    const admin = { headers: { cookie: adminCookie } }
+    const response = await fetch(records, admin)
+    assert.equal(response.status, 200)
+    assert.doesNotMatch(
+      await response.text(),
+      /providerMessageId|lastError|loginEmail|notificationEmail|fixture-receipt/,
+    )
     const preview = base + '/direct-renewal-preview'
     assert.equal(
       (await fetch(preview, { headers: { cookie: customerCookie } })).status,
@@ -706,4 +750,173 @@ test('direct renewal preview is administrator-only, read-only and preserves the 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
+})
+
+test('urgent reminders recheck claims, preserve the sent order and deduplicate each active administrator per cycle', async () => {
+  const clock = await now()
+  const near = () => renewalFixture(db, new Date(+clock + 5 * hour))
+  const late = await near(),
+    free = await near(),
+    fulfilled = await near(),
+    paid = await near()
+  const outside = await renewalFixture(db, new Date(+clock + 7 * hour))
+  const kind = 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT' as const
+  const urgent = (f: typeof late) => ({ kind, referenceId: f.subscription.id })
+  const enabled = await db.user.count({
+    where: { role: 'ADMIN', status: 'ACTIVE' },
+  })
+  await db.user.update({
+    where: { id: late.buyer.id },
+    data: { adminLabel: '内部称呼' },
+  })
+  await db.subscription.update({
+    where: { id: late.subscription.id },
+    data: { adminAlias: '账号\n一' },
+  })
+  const order = await db.order.create({ data: late.orderData() })
+  for (const f of [outside, paid])
+    await db.order.create({
+      data: f.orderData({
+        paymentStatus: 'PAID',
+        fulfillmentStatus: 'PROCESSING',
+      }),
+    })
+  await db.order.create({
+    data: free.orderData({
+      amountFen: 0,
+      paymentStatus: 'NOT_REQUIRED',
+      fulfillmentStatus: 'PROCESSING',
+    }),
+  })
+  await db.order.create({
+    data: fulfilled.orderData({
+      paymentStatus: 'PAID',
+      fulfillmentStatus: 'COMPLETED',
+    }),
+  })
+  await queueExpiryReminders(db)
+  for (const f of [late, fulfilled, outside])
+    assert.equal(await db.emailNotification.count({ where: urgent(f) }), 0)
+  for (const f of [paid, free])
+    assert.equal(
+      await db.emailNotification.count({ where: urgent(f) }),
+      enabled,
+    )
+  await customerWechatPayment(db).claim(
+    order.id,
+    late.buyer.id,
+    order.version,
+    randomUUID(),
+    'CUSTOMER',
+    'fixture-late',
+  )
+  await Promise.all([queueExpiryReminders(db), queueExpiryReminders(db)])
+  assert.equal(
+    await db.emailNotification.count({ where: urgent(late) }),
+    enabled,
+  )
+
+  // 发送前已退回待付款，先暂缓；同一账期换单再申报，发送时以实际续费单为准。
+  await db.order.update({
+    where: { id: order.id },
+    data: { paymentStatus: 'UNPAID', version: { increment: 1 } },
+  })
+  const sent: NotificationMessage[] = []
+  let reject = true
+  const worker = emailWorker(db, async (message) => {
+    if (message.kind === kind) {
+      sent.push(message)
+      if (
+        reject &&
+        message.adminV13?.fields.subscription_id === late.subscription.id
+      )
+        return { status: 'REJECTED' }
+    }
+    return { status: 'ACCEPTED', providerMessageId: 'synthetic-only' }
+  })
+  await worker()
+  await worker()
+  assert.equal(
+    await db.emailNotification.count({
+      where: {
+        ...urgent(late),
+        status: 'PENDING',
+        attempts: 0,
+        lastError: 'NO_URGENT_RENEWAL',
+      },
+    }),
+    enabled,
+  )
+  for (const f of [paid, free])
+    assert.equal(
+      sent.filter(
+        (m) =>
+          m.adminV13?.fields.subscription_id === f.subscription.id &&
+          m.subject.includes('紧急 · 续费待履约'),
+      ).length,
+      enabled,
+    )
+  await db.order.update({
+    where: { id: order.id },
+    data: {
+      fulfillmentStatus: 'CANCELLED',
+      cancelledAt: await now(),
+      version: { increment: 1 },
+    },
+  })
+  const replacement = await db.order.create({
+    data: late.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
+  })
+  async function recheck() {
+    await db.emailNotification.updateMany({
+      where: urgent(late),
+      data: { availableAt: new Date(0) },
+    })
+    await Promise.all([worker(), worker()])
+  }
+  await recheck()
+  assert.equal(
+    await db.emailNotification.count({
+      where: {
+        ...urgent(late),
+        status: 'PENDING',
+        attempts: 1,
+        lastError: 'PROVIDER_REJECTED',
+      },
+    }),
+    enabled,
+  )
+  reject = false
+  await recheck()
+  await queueExpiryReminders(db)
+  await worker()
+  const messages = sent.filter(
+    (m) => m.adminV13?.fields.subscription_id === late.subscription.id,
+  )
+  assert.equal(messages.length, enabled * 2)
+  for (const message of messages) {
+    const subject =
+      '【隔离验收商店】紧急 · 续费待核款 ' +
+      replacement.orderNo +
+      ' · 内部称呼 · 账号 一'
+    assert.equal(message.adminV13?.subject, subject)
+    assert.equal(message.subject, subject + ' · 手动创建')
+    assert(!message.subject.includes(order.orderNo))
+    assert(!('customer_display_name' in message.fields))
+  }
+  const results = await notificationRecords(
+    db,
+    notificationQuery.parse({
+      kind,
+      status: 'ACCEPTED',
+      orderNo: replacement.orderNo,
+      pageSize: '1',
+    }),
+  )
+  assert.equal(results.total, enabled)
+  assert.equal(results.items.length, 1)
+  assert.equal(results.items[0].customerName, '内部称呼')
+  assert.equal(results.items[0].renewal?.id, replacement.id)
+  assert.equal(results.items[0].attempts, 2)
+  assert(!JSON.stringify(results).includes('synthetic-only'))
 })

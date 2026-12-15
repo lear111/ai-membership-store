@@ -1,9 +1,13 @@
+import {
+  currentRenewalWhere,
+  reminderCycle,
+  reminderWindow,
+} from '../subscriptions/reminder.ts'
 import type {
   EmailNotification,
   Prisma,
   PrismaClient,
   PaymentStatus,
-  Subscription,
 } from '../../generated/prisma/client.ts'
 import { z } from 'zod'
 import { transaction } from '../../db/transaction.ts'
@@ -15,10 +19,11 @@ import type {
 } from './tencent-ses.ts'
 
 const adminExpiry = 'ADMIN_SUBSCRIPTION_EXPIRY_REMINDER'
+const adminUrgent = 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT'
 const customerExpiry = 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
-const twoDays = 48 * 60 * 60 * 1000
 const minute = 60_000
 const hour = 60 * minute
+const urgentWindow = 6 * hour
 const activeAdmins = { role: 'ADMIN', status: 'ACTIVE' } as const
 const addressSelect = { notificationEmail: true, loginEmail: true } as const
 type Tx = Prisma.TransactionClient
@@ -33,13 +38,13 @@ function address(user: Address) {
 const nickname = (value: string | null) => value?.trim() || '未设置昵称'
 const singleLine = (value?: string | null) =>
   value?.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]+/gu, ' ').trim() ?? ''
-const adminCustomerSelect = {
+export const adminCustomerSelect = {
   id: true,
   adminLabel: true,
   username: true,
   loginEmail: true,
 } as const
-function administratorCustomer(
+export function administratorCustomer(
   user: Prisma.UserGetPayload<{ select: typeof adminCustomerSelect }>,
 ) {
   const name = singleLine(user.username)
@@ -105,6 +110,7 @@ const subscriptionSelect = {
   },
 } as const
 const adminSubscriptionSelect = {
+  adminAlias: true,
   sourceType: true,
   sourceOrder: { select: { orderNo: true } },
   user: { select: adminCustomerSelect },
@@ -114,32 +120,11 @@ type ReminderSubscription = Prisma.SubscriptionGetPayload<{
   select: typeof subscriptionSelect
 }>
 
-function cycle(
-  sub: Pick<
-    Subscription,
-    | 'expiresAt'
-    | 'billingRevision'
-    | 'currentPeriodStartAt'
-    | 'currentPeriodEndAt'
-  >,
-  now: Date,
-) {
-  const start =
-    sub.currentPeriodEndAt &&
-    sub.currentPeriodEndAt <= now &&
-    sub.currentPeriodEndAt < sub.expiresAt
-      ? sub.currentPeriodEndAt
-      : sub.currentPeriodStartAt
-  return (
-    (sub.billingRevision ?? 0) + ':' + (start ?? sub.expiresAt).toISOString()
-  )
-}
-
 function due(sub: ReminderSubscription, now: Date) {
   return (
     sub.status === 'ACTIVE' &&
     sub.expiresAt > now &&
-    +sub.expiresAt <= +now + twoDays &&
+    +sub.expiresAt <= +now + reminderWindow &&
     !(
       sub.earlyRenewalUsed &&
       sub.earlyRenewedPeriodStartAt &&
@@ -150,43 +135,28 @@ function due(sub: ReminderSubscription, now: Date) {
   )
 }
 
-async function currentRenewal(
-  db: Pick<Tx, 'order'>,
-  subscriptionId: string,
+function renewalSelection(now: Date) {
+  return {
+    where: currentRenewalWhere(now),
+    orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+    select: { id: true, paymentStatus: true, amountFen: true, orderNo: true },
+  } satisfies Prisma.OrderFindFirstArgs
+}
+
+// 查询已过滤到本期未关闭的订单。只催促管理员有操作可做的两类订单。
+export function needsUrgentReminder(
+  expiresAt: Date,
   now: Date,
+  paymentStatus?: PaymentStatus,
 ) {
-  return db.order.findFirst({
-    where: {
-      subscriptionId,
-      source: 'USER',
-      kind: 'RENEWAL',
-      hidden: false,
-      cancelledAt: null,
-      OR: [
-        { renewalDeadlineAt: { gt: now } },
-        {
-          renewalDeadlineAt: null,
-          OR: [
-            { paymentStatus: { in: ['PAID', 'NOT_REQUIRED'] } },
-            { createdAt: { gt: new Date(+now - 24 * hour) } },
-          ],
-        },
-      ],
-      AND: {
-        OR: [
-          {
-            fulfillmentStatus: 'NOT_STARTED',
-            paymentStatus: { in: ['UNPAID', 'PENDING_VERIFICATION'] },
-          },
-          {
-            fulfillmentStatus: 'PROCESSING',
-            paymentStatus: { in: ['PAID', 'NOT_REQUIRED'] },
-          },
-        ],
-      },
-    },
-    select: { paymentStatus: true, amountFen: true, orderNo: true },
-  })
+  const remaining = +expiresAt - +now
+  return (
+    remaining > 0 &&
+    remaining <= urgentWindow &&
+    (paymentStatus === 'PENDING_VERIFICATION' ||
+      paymentStatus === 'PAID' ||
+      paymentStatus === 'NOT_REQUIRED')
+  )
 }
 
 export async function queueExpiryReminders(
@@ -207,32 +177,41 @@ export async function queueExpiryReminders(
       where: {
         id: after ? { gt: after } : undefined,
         status: 'ACTIVE',
-        expiresAt: { gt: now, lte: new Date(+now + twoDays) },
+        expiresAt: { gt: now, lte: new Date(+now + reminderWindow) },
       },
       orderBy: { id: 'asc' },
       take: pageSize,
-      select: subscriptionSelect,
+      // 每页批量查本期续费单，48 小时提醒发出后仍会检查新增的付款申报。
+      select: {
+        ...subscriptionSelect,
+        renewalOrders: { ...renewalSelection(now), take: 1 },
+      },
     })
     const tasks: Prisma.EmailNotificationCreateManyInput[] = []
     for (const sub of subscriptions) {
       if (signal?.aborted) return queued
       if (!due(sub, now)) continue
-      const target = { referenceId: sub.id, cycle: cycle(sub, now) }
-      for (const admin of admins)
-        tasks.push({ ...target, kind: adminExpiry, recipientId: admin.id })
-      if (
+      const order = sub.renewalOrders[0]
+      const target = {
+        referenceId: sub.id,
+        cycle: reminderCycle(sub, now),
+        relatedOrderId: order?.id ?? null,
+      }
+      const canNotifyCustomer =
         sub.user.role === 'CUSTOMER' &&
         sub.user.status === 'ACTIVE' &&
         address(sub.user)
-      ) {
-        const order = await currentRenewal(db, sub.id, now)
-        if (!order || order.paymentStatus === 'UNPAID')
-          tasks.push({
-            ...target,
-            kind: customerExpiry,
-            recipientId: sub.userId,
-          })
+      for (const admin of admins) {
+        tasks.push({ ...target, kind: adminExpiry, recipientId: admin.id })
+        if (needsUrgentReminder(sub.expiresAt, now, order?.paymentStatus))
+          tasks.push({ ...target, kind: adminUrgent, recipientId: admin.id })
       }
+      if (canNotifyCustomer && (!order || order.paymentStatus === 'UNPAID'))
+        tasks.push({
+          ...target,
+          kind: customerExpiry,
+          recipientId: sub.userId,
+        })
     }
     if (tasks.length && !signal?.aborted)
       queued += (
@@ -250,18 +229,22 @@ export async function queueExpiryReminders(
 async function prepare(
   db: Tx,
   job: EmailNotification,
-): Promise<NotificationMessage | 'DEFERRED' | null> {
+): Promise<
+  NotificationMessage | { status: 'SKIPPED' | 'DEFERRED'; reason: string }
+> {
   const recipient = await db.user.findUnique({
     where: { id: job.recipientId },
     select: { ...addressSelect, status: true, role: true },
   })
   const customer = job.kind === customerExpiry
-  const to =
-    recipient &&
-    recipient.status === 'ACTIVE' &&
-    recipient.role === (customer ? 'CUSTOMER' : 'ADMIN') &&
-    address(recipient)
-  if (!to) return null
+  if (
+    !recipient ||
+    recipient.status !== 'ACTIVE' ||
+    recipient.role !== (customer ? 'CUSTOMER' : 'ADMIN')
+  )
+    return { status: 'SKIPPED', reason: 'RECIPIENT_INACTIVE' }
+  const to = address(recipient)
+  if (!to) return { status: 'SKIPPED', reason: 'NO_ADDRESS' }
   const settings = await db.appSettings.findUnique({
     where: { id: 1 },
     select: { storeName: true, timezone: true },
@@ -283,31 +266,32 @@ async function prepare(
         },
       },
     })
-    if (!claim) return null
+    if (!claim) return { status: 'SKIPPED', reason: 'CLAIM_MISSING' }
     const { order } = claim
+    const identity = administratorCustomer(order.user)
     const title =
       job.kind === 'ADMIN_RENEWAL_PAYMENT_CLAIMED'
         ? '续费订单待核款'
         : '订单待核款'
-    const subject = prefix + title + ' · ' + order.orderNo
+    const subject = singleLine(prefix + title + ' · ' + order.orderNo)
     const productType =
       order.productTypeSnapshot === 'SUBSCRIPTION' ? '订阅商品' : '一次性商品'
     return {
       kind: job.kind,
       address: to,
-      subject,
+      subject: subject + ' · ' + identity.customer_display_name,
       fields: {
-        order_no: order.orderNo,
+        order_no: singleLine(order.orderNo),
         product_type: productType,
-        customer_name: nickname(order.user.username),
-        registration_email: order.user.loginEmail ?? '—',
+        customer_name: identity.customer_name,
+        registration_email: identity.registration_email,
       },
       adminV13: {
-        subject: singleLine(subject),
+        subject,
         fields: {
           order_no: singleLine(order.orderNo),
           product_type: productType,
-          ...administratorCustomer(order.user),
+          ...identity,
         },
       },
     }
@@ -319,12 +303,25 @@ async function prepare(
       select: subscriptionSelect,
     }),
   ])
-  if (!sub || !due(sub, now) || cycle(sub, now) !== job.cycle) return null
+  if (!sub || !due(sub, now) || reminderCycle(sub, now) !== job.cycle)
+    return { status: 'SKIPPED', reason: 'CYCLE_ENDED' }
+  const selection = renewalSelection(now)
+  const renewal = await db.order.findFirst({
+    ...selection,
+    where: { ...selection.where, subscriptionId: sub.id },
+  })
+  // 排队到发信期间可能换单，历史记录按实际复核的订单关联。
+  if (job.relatedOrderId !== (renewal?.id ?? null))
+    await db.emailNotification.update({
+      where: { id: job.id },
+      data: { relatedOrderId: renewal?.id ?? null },
+    })
   if (customer) {
-    if (sub.userId !== job.recipientId) return null
-    const order = await currentRenewal(db, sub.id, now)
+    if (sub.userId !== job.recipientId)
+      return { status: 'SKIPPED', reason: 'CUSTOMER_CHANGED' }
     // An unsuccessful verification can restore the same renewal to UNPAID.
-    if (order && order.paymentStatus !== 'UNPAID') return 'DEFERRED'
+    if (renewal && renewal.paymentStatus !== 'UNPAID')
+      return { status: 'DEFERRED', reason: 'CUSTOMER_RENEWAL_PENDING' }
     return {
       kind: job.kind,
       address: to,
@@ -333,7 +330,7 @@ async function prepare(
         product_name: sub.productNameSnapshot,
         renewal_period: sub.termSnapshot,
         renewal_amount: (
-          (order?.amountFen ?? sub.renewalPriceFen) / 100
+          (renewal?.amountFen ?? sub.renewalPriceFen) / 100
         ).toFixed(2),
         subscription_id: sub.id,
       },
@@ -344,7 +341,28 @@ async function prepare(
     select: adminSubscriptionSelect,
   })
   const identity = administratorCustomer(adminSub.user)
-  const renewal = await currentRenewal(db, sub.id, now)
+  const urgent = job.kind === adminUrgent
+  // 核款退回后，客户可能在本期再次申报。暂缓同一任务，不消耗发送次数。
+  if (
+    urgent &&
+    !needsUrgentReminder(sub.expiresAt, now, renewal?.paymentStatus)
+  )
+    return { status: 'DEFERRED', reason: 'NO_URGENT_RENEWAL' }
+  const original = adminSub.sourceOrder
+    ? singleLine(adminSub.sourceOrder.orderNo)
+    : adminSub.sourceType === 'ADMIN'
+      ? '手动创建'
+      : '—'
+  const status =
+    (renewal && renewalStatus[renewal.paymentStatus]) ?? '暂无有效续费单'
+  const alias = singleLine(adminSub.adminAlias)
+  const name = identity.customer_display_name + (alias ? ' · ' + alias : '')
+  const action = renewal
+    ? '续费' + status + ' ' + singleLine(renewal.orderNo)
+    : status
+  const title = singleLine(
+    prefix + (urgent ? '紧急 · ' + action : '订阅即将到期') + ' · ' + name,
+  )
   const zone = canonicalBillingTimezone(settings?.timezone ?? 'Asia/Shanghai')
   const label =
     new Intl.DateTimeFormat('zh-CN', {
@@ -359,30 +377,28 @@ async function prepare(
   return {
     kind: job.kind,
     address: to,
-    subject: prefix + '订阅即将到期',
+    // 旧版正文变量固定，缺失的订单定位信息由主题补齐。
+    subject:
+      title +
+      ' · ' +
+      (adminSub.sourceOrder ? '原单 ' + original : original) +
+      (urgent ? '' : ' · ' + action),
     fields: {
-      customer_name: nickname(sub.user.username),
+      customer_name: identity.customer_name,
       customer_email: address(sub.user) ?? '—',
-      product_name: sub.productNameSnapshot,
-      subscription_period: sub.termSnapshot,
+      product_name: singleLine(sub.productNameSnapshot),
+      subscription_period: singleLine(sub.termSnapshot),
       expires_at: label,
     },
     adminV13: {
-      subject: singleLine(
-        prefix + '订阅即将到期 · ' + identity.customer_display_name,
-      ),
+      subject: title,
       fields: {
         ...identity,
-        source_order_no: adminSub.sourceOrder
-          ? singleLine(adminSub.sourceOrder.orderNo)
-          : adminSub.sourceType === 'ADMIN'
-            ? '手动创建'
-            : '—',
+        source_order_no: original,
         product_name: singleLine(sub.productNameSnapshot),
         subscription_period: singleLine(sub.termSnapshot),
         expires_at: label,
-        renewal_status:
-          (renewal && renewalStatus[renewal.paymentStatus]) ?? '暂无有效续费单',
+        renewal_status: status,
         renewal_order_line: renewal
           ? '\n续费订单号　' + singleLine(renewal.orderNo)
           : '',
@@ -416,6 +432,7 @@ export function emailWorker(db: PrismaClient, send: SendNotification) {
             status: 'SENDING',
             attempts: { increment: 1 },
             startedAt: next.startedAt,
+            lastError: null,
           },
         })
       })
@@ -427,8 +444,8 @@ export function emailWorker(db: PrismaClient, send: SendNotification) {
         await finish(job, { status: 'REJECTED' }, 'PREPARE_FAILED')
         continue
       }
-      if (!message || message === 'DEFERRED') {
-        await finish(job, { status: message ?? 'SKIPPED' })
+      if ('status' in message) {
+        await finish(job, message, message.reason)
         continue
       }
       let result: SendResult
@@ -460,6 +477,7 @@ export function emailWorker(db: PrismaClient, send: SendNotification) {
           attempts: { decrement: 1 },
           availableAt: new Date(+now + minute),
           startedAt: null,
+          lastError: error,
         },
       })
       return
@@ -482,7 +500,11 @@ export function emailWorker(db: PrismaClient, send: SendNotification) {
         acceptedAt: result.status === 'ACCEPTED' ? now : null,
         providerMessageId:
           result.status === 'ACCEPTED' ? result.providerMessageId : null,
-        lastError: result.status === 'UNKNOWN' ? 'PROVIDER_UNCERTAIN' : null,
+        ...(result.status === 'SKIPPED'
+          ? { attempts: { decrement: 1 }, startedAt: null }
+          : {}),
+        lastError:
+          result.status === 'UNKNOWN' ? 'PROVIDER_UNCERTAIN' : (error ?? null),
       },
     })
   }

@@ -32,9 +32,15 @@ export async function businessSnapshot(db: Reader) {
             ...row,
             wechatPayEnabled: Number(row.wechatPayEnabled ?? 0),
           }))
-        : table === 'Product'
-          ? rows.map((row) => ({ coverImageKey: null, ...row }))
-          : rows
+        : table === 'Subscription'
+          ? rows.map((row) => ({
+              adminAlias: null,
+              followUpStatus: 'PENDING',
+              ...row,
+            }))
+          : table === 'Product'
+            ? rows.map((row) => ({ coverImageKey: null, ...row }))
+            : rows
   }
   return result
 }
