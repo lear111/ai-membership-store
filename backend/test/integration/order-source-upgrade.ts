@@ -130,6 +130,7 @@ try {
       where: { slug: 'legacy-product' },
     })
     const subscription = await db.subscription.findFirstOrThrow({
+      select: { id: true },
       where: {
         userId: customer.id,
         productId: product.id,

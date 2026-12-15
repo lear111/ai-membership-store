@@ -1,5 +1,6 @@
 // Populated tenth -> eleventh migration, exclusively in the runner's random DB.
 import assert from 'node:assert/strict'
+import { legacySubscription } from './legacy-subscription.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
@@ -47,20 +48,18 @@ try {
     await db.orderEvent.create({
       data: { orderId, eventType: 'ORDER_CREATED', actorAdminId: admin.id },
     })
-    const subscription = await db.subscription.create({
-      data: {
-        userId: customer.id,
-        productId: product.id,
-        sourceType: 'ADMIN',
-        createdByAdminId: admin.id,
-        productNameSnapshot: 'Unlinked legacy subscription',
-        productTypeSnapshot: 'SUBSCRIPTION',
-        priceSnapshotFen: 123,
-        termSnapshot: 'Unknown',
-        startedAt: new Date('2020-01-01Z'),
-        expiresAt: new Date('2099-01-01Z'),
-        renewalPriceFen: 123,
-      },
+    const subscription = await legacySubscription(db, {
+      userId: customer.id,
+      productId: product.id,
+      sourceType: 'ADMIN',
+      createdByAdminId: admin.id,
+      productNameSnapshot: 'Unlinked legacy subscription',
+      productTypeSnapshot: 'SUBSCRIPTION',
+      priceSnapshotFen: 123,
+      termSnapshot: 'Unknown',
+      startedAt: new Date('2020-01-01Z'),
+      expiresAt: new Date('2099-01-01Z'),
+      renewalPriceFen: 123,
     })
     await db.subscriptionEvent.create({
       data: {

@@ -198,7 +198,7 @@ test('empty production install has complete migration history, schema objects an
   const [history] = await db.$queryRaw<
     { n: bigint }[]
   >`SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`
-  assert.equal(Number(history.n), 15)
+  assert.equal(Number(history.n), 19)
   const [objects] = await db.$queryRaw<Record<string, bigint>[]>`
     SELECT
       (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()) AS tables_n,
@@ -207,8 +207,8 @@ test('empty production install has complete migration history, schema objects an
       (SELECT COUNT(*) FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND constraint_type='CHECK') AS checks_n,
       (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = DATABASE()) AS triggers_n
   `
-  assert.equal(Number(objects.tables_n), 14)
-  assert.equal(Number(objects.triggers_n), 10)
+  assert.equal(Number(objects.tables_n), 15)
+  assert.equal(Number(objects.triggers_n), 13)
   for (const key of ['index_columns_n', 'fks_n', 'checks_n'])
     assert.ok(Number(objects[key]) > 0)
   const counts = await Promise.all([

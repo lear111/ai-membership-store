@@ -50,9 +50,17 @@ const customerSubscriptionsOnly = process.argv.includes(
 )
 const registrationOnly = process.argv.includes('--registration-only')
 const invitationsOnly = process.argv.includes('--invitations-only')
-const emailOnly = process.argv.includes('--email-notifications-only')
-const emailUpgrade = emailOnly && !requestedFreshInstall && !browserMode
-const emailMigration = '20261202010000_email_notifications'
+const opsUpgrade = process.argv.includes('--ops-upgrade')
+const operationsOnly = process.argv.includes('--operations-only')
+const emailOnly =
+  process.argv.includes('--email-notifications-only') ||
+  opsUpgrade ||
+  operationsOnly
+const emailUpgrade =
+  emailOnly && !operationsOnly && !requestedFreshInstall && !browserMode
+const emailMigration = opsUpgrade
+  ? '20261215010000_subscription_operations'
+  : '20261202010000_email_notifications'
 const renewalOnly = process.argv.includes('--renewal-orders-only')
 const catalogOnly = process.argv.includes('--catalog-only')
 const coversOnly = process.argv.includes('--covers-only')
@@ -626,7 +634,12 @@ try {
       console.info(
         run(
           process.execPath,
-          ['test/integration/email-upgrade.ts', 'before', emailUpgradeSnapshot],
+          [
+            'test/integration/email-upgrade.ts',
+            'before',
+            emailUpgradeSnapshot,
+            emailMigration,
+          ],
           env,
         ),
       )
@@ -707,7 +720,12 @@ try {
     console.info(
       run(
         process.execPath,
-        ['test/integration/email-upgrade.ts', 'after', emailUpgradeSnapshot],
+        [
+          'test/integration/email-upgrade.ts',
+          'after',
+          emailUpgradeSnapshot,
+          emailMigration,
+        ],
         env,
       ),
     )
@@ -830,7 +848,12 @@ try {
     console.info(
       run(
         process.execPath,
-        ['--test', 'test/integration/email-notifications.test.ts'],
+        [
+          '--test',
+          operationsOnly
+            ? 'test/integration/ops-subscriptions.test.ts'
+            : 'test/integration/email-notifications.test.ts',
+        ],
         env,
       ),
     )
@@ -955,7 +978,7 @@ try {
       try {
         const versions = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL');
         const tables = await db.$queryRawUnsafe('SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()');
-        assert.equal(Number(versions[0].n), 18);
+        assert.equal(Number(versions[0].n), 19);
         assert.equal(Number(tables[0].n), 15);
         if (await db.user.count() === 0) {
           await db.user.create({ data: { loginEmail: 'model-fixture@example.com', role: 'ADMIN', status: 'DISABLED' } });
@@ -1048,25 +1071,31 @@ try {
                 ? ['registration.spec.ts']
                 : purchaseOnly
                   ? ['customer-purchase.spec.ts']
-                  : emailOnly
-                    ? ['email-notifications.spec.ts']
-                    : customerSubscriptionsOnly
-                      ? ['customer-subscriptions.spec.ts']
-                      : catalogOnly
-                        ? ['public-catalog.spec.ts']
-                        : customerCenterOnly
-                          ? ['customer-order-center.spec.ts']
-                          : adminCenterOnly
-                            ? ['admin-order-center.spec.ts']
-                            : fulfillmentOnly
-                              ? ['manual-fulfillment.spec.ts']
-                              : allBrowserFiles
-                                ? readdirSync(join(cwd, '../e2e')).filter(
-                                    (file) =>
-                                      file.endsWith('.spec.ts') &&
-                                      file !== 'auth.spec.ts',
-                                  )
-                                : []),
+                  : operationsOnly
+                    ? [
+                        'ops-dashboard.spec.ts',
+                        'ops-subscriptions.spec.ts',
+                        'email-notifications.spec.ts',
+                      ]
+                    : emailOnly
+                      ? ['email-notifications.spec.ts']
+                      : customerSubscriptionsOnly
+                        ? ['customer-subscriptions.spec.ts']
+                        : catalogOnly
+                          ? ['public-catalog.spec.ts']
+                          : customerCenterOnly
+                            ? ['customer-order-center.spec.ts']
+                            : adminCenterOnly
+                              ? ['admin-order-center.spec.ts']
+                              : fulfillmentOnly
+                                ? ['manual-fulfillment.spec.ts']
+                                : allBrowserFiles
+                                  ? readdirSync(join(cwd, '../e2e')).filter(
+                                      (file) =>
+                                        file.endsWith('.spec.ts') &&
+                                        file !== 'auth.spec.ts',
+                                    )
+                                  : []),
           ...process.argv
             .slice(2)
             .filter(
@@ -1086,6 +1115,8 @@ try {
                   '--customer-orders-only',
                   '--customer-subscriptions-only',
                   '--email-notifications-only',
+                  '--operations-only',
+                  '--ops-upgrade',
                   '--registration-only',
                   '--invitations-only',
                   '--catalog-only',

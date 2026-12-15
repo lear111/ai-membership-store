@@ -34,8 +34,8 @@ class OperationalTests(unittest.TestCase):
         }
         added = {"Order_require_renewal_deadline", "Order_freeze_renewal_deadline",
                  "OrderRevision_renewal_deadline_insert"}
-        for count in (14, 15, 16, 17, 18):
-            names = backup.TABLES | {"EmailNotification"} if count == 18 else backup.TABLES
+        for count in (14, 15, 16, 17, 18, 19):
+            names = backup.TABLES | {"EmailNotification"} if count >= 18 else backup.TABLES
             tables = [["tables", name, "BASE TABLE", "InnoDB"] for name in sorted(names)]
             expected = backup.migration_checksums({p.parent.name: p.read_bytes() for p in scripts[:count]})
             migrations = [[name, next(iter(hashes)), 1, 1] for name, hashes in expected.items()]
@@ -72,7 +72,7 @@ class OperationalTests(unittest.TestCase):
     def test_release_history_accepts_previous_archive_and_rejects_mixed_chain(self):
         directory = Path(__file__).resolve().parents[3] / "backend/prisma/migrations"
         current = release_migrations(directory)
-        self.assertEqual(len(current), 18)
+        self.assertEqual(len(current), 19)
         t25 = "20261124000000_customer_invitation_registration"
         with tempfile.TemporaryDirectory() as root:
             prior = Path(root)

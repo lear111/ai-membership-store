@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import type { Prisma, PrismaClient } from '../../src/generated/prisma/client.ts'
 import { activeCredentials } from './support.ts'
+import { legacySubscription } from './legacy-subscription.ts'
 
 export async function renewalFixture(
   db: PrismaClient,
   expiresAt = new Date(Date.now() + 4 * 86400000),
+  beforeOperations = false,
 ) {
   const buyer = await db.user.create({
     data: {
@@ -25,28 +27,29 @@ export async function renewalFixture(
       servicePeriodCount: 1,
     },
   })
-  const subscription = await db.subscription.create({
-    data: {
-      userId: buyer.id,
-      productId: product.id,
-      sourceType: 'ADMIN',
-      productNameSnapshot: product.name,
-      productTypeSnapshot: product.type,
-      priceSnapshotFen: product.priceFen,
-      termSnapshot: product.termLabel,
-      renewalPriceFen: 1750,
-      servicePeriodUnitSnapshot: 'MONTH',
-      servicePeriodCountSnapshot: 2,
-      startedAt: new Date('2024-01-01T00:00:00Z'),
-      billingRevision: 1,
-      billingAnchorAt: expiresAt,
-      billingTimezone: 'UTC',
-      earlyRenewalUsed: false,
-      currentPeriodStartAt: new Date(expiresAt.getTime() - 30 * 86400000),
-      currentPeriodEndAt: expiresAt,
-      expiresAt,
-    },
-  })
+  const data: Prisma.SubscriptionUncheckedCreateInput = {
+    userId: buyer.id,
+    productId: product.id,
+    sourceType: 'ADMIN',
+    productNameSnapshot: product.name,
+    productTypeSnapshot: product.type,
+    priceSnapshotFen: product.priceFen,
+    termSnapshot: product.termLabel,
+    renewalPriceFen: 1750,
+    servicePeriodUnitSnapshot: 'MONTH',
+    servicePeriodCountSnapshot: 2,
+    startedAt: new Date('2024-01-01T00:00:00Z'),
+    billingRevision: 1,
+    billingAnchorAt: expiresAt,
+    billingTimezone: 'UTC',
+    earlyRenewalUsed: false,
+    currentPeriodStartAt: new Date(expiresAt.getTime() - 30 * 86400000),
+    currentPeriodEndAt: expiresAt,
+    expiresAt,
+  }
+  const subscription = beforeOperations
+    ? await legacySubscription(db, data)
+    : await db.subscription.create({ data })
   const terms = {
     productId: product.id,
     amountFen: 1750,

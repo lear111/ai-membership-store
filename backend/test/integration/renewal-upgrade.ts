@@ -32,6 +32,7 @@ async function snapshot() {
   if (phase === 'before') {
     expected.delete(newMigration)
     expected.delete('20261202010000_email_notifications')
+    expected.delete('20261215010000_subscription_operations')
   }
   assert.equal(history.length, phase === 'before' ? 16 : 18)
   assert.deepEqual(
@@ -83,7 +84,8 @@ async function snapshot() {
     history: history.filter(
       (row) =>
         row.name !== newMigration &&
-        row.name !== '20261202010000_email_notifications',
+        row.name !== '20261202010000_email_notifications' &&
+        row.name !== '20261215010000_subscription_operations',
     ),
 
     orders: await db.order.findMany({
@@ -91,7 +93,10 @@ async function snapshot() {
       orderBy: { id: 'asc' },
     }),
     events: await db.orderEvent.findMany({ orderBy: { id: 'asc' } }),
-    subscriptions: await db.subscription.findMany({ orderBy: { id: 'asc' } }),
+    subscriptions: await db.subscription.findMany({
+      omit: { adminAlias: true, followUpStatus: true },
+      orderBy: { id: 'asc' },
+    }),
     revisions: await db.orderRevision.findMany({ orderBy: { id: 'asc' } }),
     metadata,
   }
@@ -99,7 +104,7 @@ async function snapshot() {
 
 try {
   if (phase === 'before') {
-    const fixture = await renewalFixture(db)
+    const fixture = await renewalFixture(db, undefined, true)
     // Version 16 has no deadline column. Select only fields known to that client.
     const legacy = { ...fixture.orderData(), renewalDeadlineAt: undefined }
     const legacySelect = {
