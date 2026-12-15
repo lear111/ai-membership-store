@@ -46,7 +46,7 @@ test('real subscription creation, frozen eight-field data, editing, renewal, arc
     )
       throw new Error('Out-of-scope operation')
   })
-  await page.goto('/admin/login')
+  await page.goto('/admin/login?redirect=/admin/users')
   await page.getByLabel('登录邮箱', { exact: true }).fill(env.ADMIN_EMAIL)
   await page.getByLabel('密码', { exact: true }).fill(env.ADMIN_PASSWORD)
   const [login] = await Promise.all([

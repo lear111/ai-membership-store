@@ -1,6 +1,7 @@
 import type { z } from 'zod'
 import type { Prisma, PrismaClient } from '../../generated/prisma/client.ts'
 import { ApiError } from '../../http/errors.ts'
+import { queueWhere } from './dashboard.ts'
 import type { listAdminOrders, listCustomerOrders } from './schemas.ts'
 import {
   adminOrderDto,
@@ -88,7 +89,10 @@ export function orderReadService(database: PrismaClient) {
     async listAdmin(input: AdminFilters) {
       const now = await databaseNow()
       const where: Prisma.OrderWhereInput = {
-        ...orderWhere(input, now),
+        AND: [
+          orderWhere(input, now),
+          ...(input.queue ? [queueWhere(input.queue, now)] : []),
+        ],
         productTypeSnapshot: input.productType,
         ...(input.customer
           ? { user: { is: customerSearch(input.customer) } }

@@ -50,7 +50,7 @@ test.beforeAll(async ({ browser }) => {
   try {
     const page = await context.newPage()
     guardRequests(page)
-    await page.goto('/admin/login')
+    await page.goto('/admin/login?redirect=/admin/users')
     await page
       .getByRole('textbox', { name: '登录邮箱', exact: true })
       .fill(env.ADMIN_EMAIL)

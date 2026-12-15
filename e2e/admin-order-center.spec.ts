@@ -60,7 +60,8 @@ async function setup(
     await page.getByRole('textbox', { name: '登录邮箱' }).fill(env.ADMIN_EMAIL)
     await page.getByLabel('密码', { exact: true }).fill(env.ADMIN_PASSWORD)
     await page.getByRole('button', { name: '登录', exact: true }).click()
-    await expect(page).toHaveURL(/\/admin\/users$/)
+    await expect(page).toHaveURL('/admin')
+    await expect(page.getByRole('heading', { name: '经营概览' })).toBeVisible()
   } else {
     const token = newToken()
     await db.session.create({
