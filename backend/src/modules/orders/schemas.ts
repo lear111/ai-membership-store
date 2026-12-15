@@ -37,8 +37,14 @@ const filters = {
 }
 
 export const listCustomerOrders = z.strictObject(filters)
+export const adminQueue = z.enum([
+  'PENDING_VERIFICATION',
+  'PROCESSING',
+  'REFUND_PENDING',
+])
 export const listAdminOrders = z.strictObject({
   ...filters,
+  queue: adminQueue.optional(),
   productType: z.enum(['SUBSCRIPTION', 'ONE_TIME']).optional(),
   customer: z.string().trim().max(254).default(''),
 })

@@ -5,6 +5,7 @@ import { Router } from 'express'
 import type { PrismaClient } from '../../generated/prisma/client.ts'
 import { id } from '../users/schemas.ts'
 import { orderReadService } from './service.ts'
+import { dashboard } from './dashboard.ts'
 import { orderCreationService } from './create.ts'
 import { orderEditService } from './edit.ts'
 import { orderCancellationService } from './cancel.ts'
@@ -44,6 +45,10 @@ export function adminOrderRoutes(database: PrismaClient) {
   const cancel = orderCancellationService(database)
   router.use(offlinePaymentRoutes(database))
   router.use(offlineRefundRoutes(database))
+  router.get('/dashboard', async (request, response) => {
+    orderDetailQuery.parse(request.query)
+    response.set('Cache-Control', 'no-store').json(await dashboard(database))
+  })
   const events = orderEventService(database),
     note = orderNoteService(database)
   router.get('/orders/:id/events', async (request, response) => {

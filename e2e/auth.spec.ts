@@ -38,7 +38,7 @@ async function submitLogin(page: Page) {
   expect(response.status()).toBe(200)
 }
 async function login(page: Page) {
-  await page.goto('/admin/login')
+  await page.goto('/admin/login?redirect=/admin/users')
   await page
     .getByRole('textbox', { name: '登录邮箱', exact: true })
     .fill(env.ADMIN_EMAIL)
