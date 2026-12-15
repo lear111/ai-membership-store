@@ -45,10 +45,15 @@ export function tencentSesSender(
   } = {},
 ): SendNotification {
   return async (message) => {
+    // 紧急提醒有独立的去重类型，正文沿用同一版本的管理员到期模板。
+    const templateKind =
+      message.kind === 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT'
+        ? 'ADMIN_SUBSCRIPTION_EXPIRY_REMINDER'
+        : message.kind
     const adminId =
-      message.kind === 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
+      templateKind === 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
         ? undefined
-        : adminTemplates[message.kind]
+        : adminTemplates[templateKind]
     const content = adminId === undefined ? message : message.adminV13
     if (!content) return { status: 'REJECTED' }
     const body = JSON.stringify({

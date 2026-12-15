@@ -10,5 +10,5 @@ export const legacyTemplateIds = {
 
 export type AdminTemplateKind = Exclude<
   EmailNotificationKind,
-  'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
+  'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER' | 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT'
 >

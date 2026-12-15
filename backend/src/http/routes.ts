@@ -11,6 +11,10 @@ import { customerService } from '../modules/users/service.ts'
 import * as schemas from '../modules/users/schemas.ts'
 import { settingsService } from '../modules/settings/service.ts'
 import { wechatPaymentRoutes } from '../modules/settings/wechat-routes.ts'
+import {
+  notificationQuery,
+  notificationRecords,
+} from '../modules/notifications/records.ts'
 import { ApiError } from './errors.ts'
 import { csrf, rateLimit } from './security.ts'
 import {
@@ -129,6 +133,14 @@ export function applicationRoutes(database: PrismaClient, env: Environment) {
     productSettingsRoutes(database, env.PRODUCT_COVER_STORAGE_DIR),
   )
   router.use('/admin', wechatPaymentRoutes(database, env.WECHAT_QR_STORAGE_DIR))
+  router.get('/admin/notifications', async (request, response) => {
+    response.json(
+      await notificationRecords(
+        database,
+        notificationQuery.parse(request.query),
+      ),
+    )
+  })
   router.use('/admin', subscriptionRoutes(database))
   router.use('/admin', adminOrderRoutes(database))
   router.get('/admin/users', async (request, response) => {
