@@ -73,9 +73,12 @@ export function customerSubscriptionRoutes(database: PrismaClient) {
   return router
 }
 
-export function subscriptionRoutes(database: PrismaClient) {
+export function subscriptionRoutes(
+  database: PrismaClient,
+  remindersEnabled: boolean,
+) {
   const router = Router()
-  const service = subscriptionService(database)
+  const service = subscriptionService(database, remindersEnabled)
   router.get(
     '/subscriptions/:id/direct-renewal-preview',
     async (request, response) => {
@@ -146,6 +149,18 @@ export function subscriptionRoutes(database: PrismaClient) {
       await service.edit(
         id.parse(request.params.id),
         schemas.editSubscription.parse(request.body),
+        response.locals.principal.user.id,
+        response.locals.requestId,
+        schemas.idempotencyKey.parse(request.get('Idempotency-Key')),
+      ),
+    )
+  })
+  router.patch('/subscriptions/:id/follow-up', async (request, response) => {
+    emptyQuery.parse(request.query)
+    response.json(
+      await service.followUp(
+        id.parse(request.params.id),
+        schemas.followUp.parse(request.body),
         response.locals.principal.user.id,
         response.locals.requestId,
         schemas.idempotencyKey.parse(request.get('Idempotency-Key')),

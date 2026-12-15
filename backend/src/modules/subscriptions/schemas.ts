@@ -42,6 +42,22 @@ export const renewSubscription = z.strictObject({
   renewalPriceFen: fen.optional(),
 })
 export const terminateSubscription = z.strictObject({ version, reason })
+export const followUp = z
+  .strictObject({
+    version,
+    adminAlias: z
+      .string()
+      .max(80)
+      // Check the original input before trimming so pasted controls are rejected.
+      .regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u)
+      .transform((value) => value.trim() || null)
+      .nullable()
+      .optional(),
+    followUpStatus: z
+      .enum(['PENDING', 'CONTACTED', 'DECLINED', 'INTERESTED'])
+      .optional(),
+  })
+  .refine((v) => v.adminAlias !== undefined || v.followUpStatus !== undefined)
 export const idempotencyKey = z
   .string()
   .min(1)
@@ -54,8 +70,10 @@ export const listSubscriptions = z
     userId: id.optional(),
     productId: id.optional(),
     status: z.enum(['ACTIVE', 'TERMINATED']).optional(),
-    sourceType: z.enum(['ADMIN', 'SYSTEM']).optional(),
-    expiry: z.enum(['ALL', 'UPCOMING', 'EXPIRED']).default('ALL'),
+    sourceType: z.enum(['ADMIN', 'SYSTEM', 'ORDER']).optional(),
+    expiry: z
+      .enum(['ALL', 'NEXT_24H', 'NEXT_48H', 'UPCOMING', 'EXPIRED'])
+      .default('ALL'),
     from: timestamp.optional(),
     to: timestamp.optional(),
     page: z.coerce.number().int().min(1).max(10000).default(1),
