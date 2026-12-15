@@ -180,7 +180,7 @@ Recommended navigation:
 ### Subscription management
 - Search subscriptions by customer, product, status, or expiry.
 - View initial and renewal orders.
-- Record start and expiry dates confirmed by supplier.
+- View the subscription start and expiry dates and adjust an eligible subscription’s expiry when needed.
 - Record renewal price snapshot.
 - Suspend or mark a subscription expired when appropriate.
 - View reminder history.
@@ -235,9 +235,8 @@ Recommended navigation:
 - A subscription record is created or activated only after supplier completes the initial service and the operator confirms it.
 - Each renewal is a new order linked to the existing subscription.
 - Renewal price is snapshotted when renewal order is created.
-- Operator records the new expiry date based on supplier confirmation.
-- Do not automatically add a fixed number of days until supplier renewal behavior is confirmed for that product.
-- Expiry reminders are configurable; initial proposed schedule: 7, 3, and 1 day before expiry.
+- On successful customer renewal fulfillment the system sets the new expiry from the linked subscription’s structured service period. Administrators can adjust the expiry afterward through subscription management. An early renewal extends the subscription from its existing expiry. See [D122 and D124](40-customer-subscription-renewal-flow.md).
+- Open renewal seven days before expiry and send one reminder two days before expiry. Suppress it for the cycle once renewed, payment is claimed, or the order awaits fulfillment. After expiry customers start a new purchase.
 - Reminder jobs must be idempotent.
 - A reminder does not create or charge a renewal.
 

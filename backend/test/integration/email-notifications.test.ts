@@ -819,7 +819,7 @@ test('urgent reminders recheck claims, preserve the sent order and deduplicate e
   // 发送前已退回待付款，先暂缓；同一账期换单再申报，发送时以实际续费单为准。
   await db.order.update({
     where: { id: order.id },
-    data: { paymentStatus: 'UNPAID' },
+    data: { paymentStatus: 'UNPAID', version: { increment: 1 } },
   })
   const sent: NotificationMessage[] = []
   let reject = true
@@ -858,7 +858,11 @@ test('urgent reminders recheck claims, preserve the sent order and deduplicate e
     )
   await db.order.update({
     where: { id: order.id },
-    data: { fulfillmentStatus: 'CANCELLED', cancelledAt: await now() },
+    data: {
+      fulfillmentStatus: 'CANCELLED',
+      cancelledAt: await now(),
+      version: { increment: 1 },
+    },
   })
   const replacement = await db.order.create({
     data: late.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),

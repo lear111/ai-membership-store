@@ -844,7 +844,11 @@ try {
     // Fresh runner-owned database, fictional login/settings fixtures; never Seed.
     run(process.execPath, ['test/integration/product-fixture.ts'], env)
   }
-  if (emailOnly && !browserMode) {
+  if (opsUpgrade && emailUpgrade) {
+    // This historical database deliberately contains an accepted message.
+    // The separate email suite requires a pristine queue.
+    console.info('Verified the populated notification upgrade independently.')
+  } else if (emailOnly && !browserMode) {
     console.info(
       run(
         process.execPath,

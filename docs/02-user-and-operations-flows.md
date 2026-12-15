@@ -86,18 +86,18 @@ The platform does not verify a third-party mailbox unless an explicitly approved
 ## 7. Subscription renewal
 
 1. Customer opens My Subscriptions.
-2. Customer selects an eligible subscription.
-3. Site displays current renewal price and creates renewal order.
-4. Customer pays.
-5. Operator verifies payment.
+2. Customer selects their subscription during its seven-day renewal window, optionally via the single reminder sent two days before expiry.
+3. Customer confirms the displayed price. Reuse an existing valid order at its frozen amount. For a new order, show any changed quote and obtain confirmation again before creation.
+4. For a positive amount, customer pays and operator confirms receipt.
+5. A zero-price order goes straight to manual fulfillment.
 6. Supplier request email is queued.
 7. Operator manually transfers supplier renewal cost.
 8. Supplier completes renewal.
-9. Operator records new expiry date confirmed by supplier.
-10. Renewal order is completed and linked to subscription.
+9. Operator verifies successful service renewal.
+10. On completion, the system automatically calculates the new expiry from the linked subscription’s service period. An administrator can subsequently adjust the expiry of an eligible subscription in the subscription editor.
 11. Subscription page reflects new expiry and retains all historical renewal orders.
 
-Do not assume renewals stack automatically. Confirm supplier behavior per product.
+A renewal order closes at the expiry captured from the linked subscription when the order was created (D130). Initial subscription and one-time orders use 24 hours from creation. Before manually editing the expiry, the operator settles any pending renewal and its payment. The order keeps its recorded cutoff (D131). Successful early renewal adds one subscription period from the existing expiry (D124). After natural expiry, use a new purchase. Treat a renewal actually completed by the supplier before expiry as successful even when recorded later. Refund confirmed receipts in full if renewal failed. See [the renewal design](40-customer-subscription-renewal-flow.md).
 
 ## 8. One-time service
 

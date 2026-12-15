@@ -1,6 +1,6 @@
 # Current Project Status
 
-**Verified implementation snapshot** — `main` at [`79e61bd1cd9a453f89cb8f9cb117d4c4ba3d9e04`](https://github.com/lear111/ai-membership-store/commit/79e61bd1cd9a453f89cb8f9cb117d4c4ba3d9e04), including the one-off backup tooling from [PR #58](https://github.com/lear111/ai-membership-store/pull/58). The last application implementation change in this release was [PR #55](https://github.com/lear111/ai-membership-store/pull/55) at `408b3b276a26abe97be2b519f5d8d9f19fc68682`, following T25 in PR #54.
+**Subscription operations** The [operations contract](42-subscription-operations.md) covers the live ADMIN overview, expiry filters, order links, private aliases and follow-up, six-hour escalation and notification history. This change builds on PRs #66–#68 and introduces migration 19. The deployment record for a particular environment must be checked independently.
 
 This index distinguishes merged capabilities from reported production deployment and acceptance. The [T27 release record](36-t27-batch-release.md) contains the deployment evidence and the scope of the checks already performed.
 
@@ -15,7 +15,9 @@ The current main includes the customer order detail and product description link
 
 ## Current work priority
 
-**T28.1 — on-demand renewal orders and 24-hour payment expiry (approved scope, not implemented).** See the [T28.1 contract](39-renewal-order-creation-timeout.md) and D113–D116. Customer-confirmed creation/reuse and the existing timeout worker are the next feature scope. The current database creator CHECK rejects visible USER renewal orders; the incremental migration proposal must be reviewed before implementation proceeds. Price, period, eligibility, full payment/fulfillment and customer UI remain undecided/out of scope. No application change or deployment is implied.
+**Administrator email updates.** [PR #68](https://github.com/lear111/ai-membership-store/pull/68) supports optional new administrator templates. Keep existing approved body templates until the separate review and trial in [section 9](41-order-subscription-email-notifications.md) are complete. The current subject identifies the customer and order even with the original templates.
+
+**T28 renewal orders.** PR #62 merged internal order creation and reuse, and PR #64 added internal quote reconfirmation and zero-price order creation. [PR #65](https://github.com/lear111/ai-membership-store/pull/65) adds migration 17, a frozen renewal deadline, the persisted expired state, renewal eligibility checks and the admin guard for expiry edits. Legacy renewals retain their original payment deadline. [PR #66](https://github.com/lear111/ai-membership-store/pull/66) connects customer checkout, WeChat payment claims, manual receipt verification, fulfillment, and expiry reconciliation with refunds. [PR #67](https://github.com/lear111/ai-membership-store/pull/67) merged at `75536142fcaafb27f29fcecd44c4284196a4bf1e` with notification queues and the editable direct-renewal expiry preview. Production switched to this release on 2026-12-03 after restoring the encrypted backup in isolation. Migration 18, API readiness and both existing workers passed verification. Production email notifications were enabled on 2026-12-03 after the owner confirmed receipt of all four template tests and verified the copy and renewal entry link. [First-release design](40-customer-subscription-renewal-flow.md)
 
 [T23.5-8 storefront launch polish](30-storefront-launch-preparation.md) is merged in PR #53. The public name API, shared branding and demonstration label are implemented.
 
@@ -65,18 +67,18 @@ The repository uses Vue 3, TypeScript, Vite and Element Plus, with Node.js 24, E
 
 | Area | Boundary at this snapshot |
 | --- | --- |
-| Operating overview | The dashboard remains Mock. Real products, customers, settings, order centers and subscription reads must not be reverted to Mock. |
-| Renewals | Customer/order-based renewal and SYSTEM_RENEWAL execution are not implemented services. The model includes renewal structures, and legacy ADMIN direct subscription renewal remains a compatibility API; neither means the order-renewal flow is complete. See [lifecycle design](17-order-creation-and-lifecycle-design.md), [Phase 2 contract](14-user-subscription-core.md) and [T28.1 approved scope](39-renewal-order-creation-timeout.md). |
+| Operating overview | Live counts and actionable links use ADMIN APIs. The 24-hour, 48-hour and seven-day expiry windows overlap. |
+| Renewals | Customers can place and pay their own renewal orders. Confirmed fulfillment extends the original subscription. Administrators reconcile expired orders and record full refunds on failed renewals. Direct ADMIN renewal can prefill the next expiry date. Production sends subscription reminder emails according to the confirmed 48-hour rules. [T28.1](39-renewal-order-creation-timeout.md), [follow-on design](40-customer-subscription-renewal-flow.md), [Phase 2](14-user-subscription-core.md). |
 | Payment providers | No provider checkout, payment webhook, automatic refund or money movement. The WeChat QR and customer claim support manual verification only. |
 | Customer payment/refund evidence | No proof upload or customer refund-request workflow. Customer order responses do not expose administrator payment/refund attempt evidence. |
 | Registration and email ownership | Ordinary and invitation registration are implemented. Email ownership remains unverified: invitation possession authorizes claiming the pre-created record but does not prove control of the mailbox. Duplicate-email behavior and the per-process connection-IP limiter retain their documented limits. |
-| Email and supplier integration | No SMTP/outbox worker, supplier API, automatic supplier transfer or automated third-party activation. Planned supplier/customer email and expiry reminders remain future work. |
-| Other planned APIs | Notification, verification-code and API-key APIs remain absent. |
+| Email and supplier integration | Five notification kinds use the existing four Tencent SES templates by default. An accepted request does not establish delivery. No supplier automation. |
+| Other planned APIs | The ADMIN mail history is read-only. Verification-code and API-key APIs remain absent. |
 | Production acceptance | T25/T26 are live. A real customer claim using a valid invitation and the signed-in administrator checks for product management and purchase forms are still pending. [T27 release record](36-t27-batch-release.md) |
 
 ## Migrations, storage and release evidence
 
-- The repository and production are on the 15-migration chain. The production rollout verified T25 `20261124000000_customer_invitation_registration` after the historical product-cover migration before selecting the compatible runtime. Preserve all committed historical SQL and checksums.
+- Migration 16 enabled customer renewals. Migration 17 applies renewal deadlines. Migration 18 added the mail queue. Migration 19 adds administrator-only subscription metadata, a nullable order association and the urgent reminder kind. See [migration and verification](42-subscription-operations.md#5-升级与验收).
 - `WECHAT_QR_STORAGE_DIR` and `PRODUCT_COVER_STORAGE_DIR` must be separate, private persistent storage. Include the database and both image directories in coordinated backups. Superseded/unpublished image files are intentionally retained; use the maintenance procedures in the [WeChat settings guide](13-products-settings-forms.md) and [cover guide](29-product-cover-images.md) before cleanup.
 - T25 migration 15 makes `User.loginEmail` and `Order.contactEmailSnapshot` nullable, adds an ACTIVE-credential CHECK and extends the OrderRevision V1 JSON whitelist only to permit a NULL contact snapshot. Its targeted cleanup affects only never-activated ADMIN-created CUSTOMER profiles. The production preflight found zero eligible profiles, and business-table row counts were unchanged after migration.
 - Test results in implementation reports belong to the runs recorded there. Do not treat an earlier commit's report as evidence that a later commit was rerun. A new validation report should identify the tested commit and commands, including the explicit database/E2E suite selectors where applicable.
