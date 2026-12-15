@@ -1,3 +1,4 @@
+import { reminderCycle } from '../src/modules/subscriptions/reminder.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -6,7 +7,6 @@ import {
 } from '../src/modules/subscriptions/schemas.ts'
 import {
   subscriptionFilter,
-  reminderCycle,
   reminderBlock,
 } from '../src/modules/subscriptions/admin-read.ts'
 

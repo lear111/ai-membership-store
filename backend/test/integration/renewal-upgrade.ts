@@ -34,7 +34,7 @@ async function snapshot() {
     expected.delete('20261202010000_email_notifications')
     expected.delete('20261215010000_subscription_operations')
   }
-  assert.equal(history.length, phase === 'before' ? 16 : 18)
+  assert.equal(history.length, phase === 'before' ? 16 : 19)
   assert.deepEqual(
     history.map((row) => row.name).sort(),
     [...expected.keys()].sort(),
@@ -214,7 +214,7 @@ try {
     assert.equal(+orderDeadline(old).expiresAt, +old.createdAt + 86400000)
     assert.notEqual(+orderDeadline(old).expiresAt, +old.subscription!.expiresAt)
     console.info(
-      '16-to-17 upgrade preserved populated business rows, checks, triggers, indexes, foreign keys and all prior migration checksums.',
+      '16-to-19 upgrade preserved populated business rows, checks, triggers, indexes, foreign keys and all prior migration checksums.',
     )
   }
 } finally {

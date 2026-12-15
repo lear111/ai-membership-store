@@ -1,9 +1,13 @@
+import {
+  currentRenewalWhere,
+  reminderCycle,
+  reminderWindow,
+} from '../subscriptions/reminder.ts'
 import type {
   EmailNotification,
   Prisma,
   PrismaClient,
   PaymentStatus,
-  Subscription,
 } from '../../generated/prisma/client.ts'
 import { z } from 'zod'
 import { transaction } from '../../db/transaction.ts'
@@ -17,7 +21,6 @@ import type {
 const adminExpiry = 'ADMIN_SUBSCRIPTION_EXPIRY_REMINDER'
 const adminUrgent = 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT'
 const customerExpiry = 'CUSTOMER_SUBSCRIPTION_RENEWAL_REMINDER'
-const twoDays = 48 * 60 * 60 * 1000
 const minute = 60_000
 const hour = 60 * minute
 const urgentWindow = 6 * hour
@@ -117,32 +120,11 @@ type ReminderSubscription = Prisma.SubscriptionGetPayload<{
   select: typeof subscriptionSelect
 }>
 
-function cycle(
-  sub: Pick<
-    Subscription,
-    | 'expiresAt'
-    | 'billingRevision'
-    | 'currentPeriodStartAt'
-    | 'currentPeriodEndAt'
-  >,
-  now: Date,
-) {
-  const start =
-    sub.currentPeriodEndAt &&
-    sub.currentPeriodEndAt <= now &&
-    sub.currentPeriodEndAt < sub.expiresAt
-      ? sub.currentPeriodEndAt
-      : sub.currentPeriodStartAt
-  return (
-    (sub.billingRevision ?? 0) + ':' + (start ?? sub.expiresAt).toISOString()
-  )
-}
-
 function due(sub: ReminderSubscription, now: Date) {
   return (
     sub.status === 'ACTIVE' &&
     sub.expiresAt > now &&
-    +sub.expiresAt <= +now + twoDays &&
+    +sub.expiresAt <= +now + reminderWindow &&
     !(
       sub.earlyRenewalUsed &&
       sub.earlyRenewedPeriodStartAt &&
@@ -155,35 +137,7 @@ function due(sub: ReminderSubscription, now: Date) {
 
 function renewalSelection(now: Date) {
   return {
-    where: {
-      source: 'USER',
-      kind: 'RENEWAL',
-      hidden: false,
-      cancelledAt: null,
-      fulfilledAt: null,
-      OR: [
-        { renewalDeadlineAt: { gt: now } },
-        {
-          renewalDeadlineAt: null,
-          OR: [
-            { paymentStatus: { in: ['PAID', 'NOT_REQUIRED'] } },
-            { createdAt: { gt: new Date(+now - 24 * hour) } },
-          ],
-        },
-      ],
-      AND: {
-        OR: [
-          {
-            fulfillmentStatus: 'NOT_STARTED',
-            paymentStatus: { in: ['UNPAID', 'PENDING_VERIFICATION'] },
-          },
-          {
-            fulfillmentStatus: 'PROCESSING',
-            paymentStatus: { in: ['PAID', 'NOT_REQUIRED'] },
-          },
-        ],
-      },
-    },
+    where: currentRenewalWhere(now),
     orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
     select: { id: true, paymentStatus: true, amountFen: true, orderNo: true },
   } satisfies Prisma.OrderFindFirstArgs
@@ -223,7 +177,7 @@ export async function queueExpiryReminders(
       where: {
         id: after ? { gt: after } : undefined,
         status: 'ACTIVE',
-        expiresAt: { gt: now, lte: new Date(+now + twoDays) },
+        expiresAt: { gt: now, lte: new Date(+now + reminderWindow) },
       },
       orderBy: { id: 'asc' },
       take: pageSize,
@@ -240,7 +194,7 @@ export async function queueExpiryReminders(
       const order = sub.renewalOrders[0]
       const target = {
         referenceId: sub.id,
-        cycle: cycle(sub, now),
+        cycle: reminderCycle(sub, now),
         relatedOrderId: order?.id ?? null,
       }
       const canNotifyCustomer =
@@ -349,7 +303,7 @@ async function prepare(
       select: subscriptionSelect,
     }),
   ])
-  if (!sub || !due(sub, now) || cycle(sub, now) !== job.cycle)
+  if (!sub || !due(sub, now) || reminderCycle(sub, now) !== job.cycle)
     return { status: 'SKIPPED', reason: 'CYCLE_ENDED' }
   const selection = renewalSelection(now)
   const renewal = await db.order.findFirst({

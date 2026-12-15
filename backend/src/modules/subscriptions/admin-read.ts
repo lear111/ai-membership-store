@@ -1,9 +1,10 @@
+import {
+  currentRenewalWhere,
+  reminderCycle,
+  reminderWindow,
+} from './reminder.ts'
 import { z } from 'zod'
-import type {
-  Prisma,
-  PaymentStatus,
-  Subscription,
-} from '../../generated/prisma/client.ts'
+import type { Prisma, PaymentStatus } from '../../generated/prisma/client.ts'
 import { adminUserSelect } from '../users/service.ts'
 import type { listSubscriptions } from './schemas.ts'
 
@@ -57,40 +58,6 @@ export function subscriptionFilter(input: Query, now: Date) {
   return { where, orderBy }
 }
 
-// 与 notifications/service.ts 的 currentRenewal 一致，批量读取时由关联限定订阅。
-// 历史无冻结截止的未核款单仍沿用 24 小时，已核款单或零元单不按 24 小时失效。
-export function currentRenewalWhere(now: Date) {
-  return {
-    source: 'USER',
-    kind: 'RENEWAL',
-    hidden: false,
-    cancelledAt: null,
-    fulfilledAt: null,
-    OR: [
-      { renewalDeadlineAt: { gt: now } },
-      {
-        renewalDeadlineAt: null,
-        OR: [
-          { paymentStatus: { in: ['PAID', 'NOT_REQUIRED'] } },
-          { createdAt: { gt: new Date(+now - 24 * hour) } },
-        ],
-      },
-    ],
-    AND: {
-      OR: [
-        {
-          fulfillmentStatus: 'NOT_STARTED',
-          paymentStatus: { in: ['UNPAID', 'PENDING_VERIFICATION'] },
-        },
-        {
-          fulfillmentStatus: 'PROCESSING',
-          paymentStatus: { in: ['PAID', 'NOT_REQUIRED'] },
-        },
-      ],
-    },
-  } satisfies Prisma.OrderWhereInput
-}
-
 export function adminRelations(now: Date) {
   return {
     user: { select: adminUserSelect },
@@ -100,6 +67,7 @@ export function adminRelations(now: Date) {
     },
     renewalOrders: {
       where: currentRenewalWhere(now),
+      take: 1,
       select: {
         id: true,
         orderNo: true,
@@ -114,26 +82,6 @@ export function adminRelations(now: Date) {
 type AdminRow = Prisma.SubscriptionGetPayload<{
   include: ReturnType<typeof adminRelations>
 }>
-type Period = Pick<
-  Subscription,
-  | 'billingRevision'
-  | 'expiresAt'
-  | 'currentPeriodStartAt'
-  | 'currentPeriodEndAt'
->
-
-// 与通知任务的 cycle 相同，提前续费后，原账期结束才切换到下一期。
-export function reminderCycle(sub: Period, now: Date) {
-  const start =
-    sub.currentPeriodEndAt &&
-    sub.currentPeriodEndAt <= now &&
-    sub.currentPeriodEndAt < sub.expiresAt
-      ? sub.currentPeriodEndAt
-      : sub.currentPeriodStartAt
-  return (
-    (sub.billingRevision ?? 0) + ':' + (start ?? sub.expiresAt).toISOString()
-  )
-}
 
 const email = z.email()
 export function reminderBlock(
@@ -173,7 +121,7 @@ export function reminderBlock(
     now < sub.currentPeriodEndAt
   )
     return 'RENEWED'
-  if (+sub.expiresAt > +now + 48 * hour) return 'OUTSIDE_WINDOW'
+  if (+sub.expiresAt > +now + reminderWindow) return 'OUTSIDE_WINDOW'
   if (paymentStatus === 'PENDING_VERIFICATION') return 'VERIFYING'
   if (paymentStatus === 'PAID' || paymentStatus === 'NOT_REQUIRED')
     return 'PROCESSING'

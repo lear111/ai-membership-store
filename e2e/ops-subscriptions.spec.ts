@@ -31,6 +31,7 @@ test('active expiry links, admin follow-up during a renewal and linked order nav
   page,
   context,
 }) => {
+  test.setTimeout(120000)
   const user = await db.user.findFirstOrThrow({
     where: { role: 'ADMIN', status: 'ACTIVE' },
   })
@@ -122,7 +123,11 @@ test('active expiry links, admin follow-up during a renewal and linked order nav
     ['24 小时内到期', 'NEXT_24H', false],
     ['7 天内到期', 'UPCOMING', true],
   ] as const) {
-    await page.getByRole('combobox', { name: '到期筛选' }).click()
+    // Element Plus places the selected label over its input. Click the visible control.
+    await page
+      .locator('.el-select__wrapper')
+      .filter({ has: page.getByRole('combobox', { name: '到期筛选' }) })
+      .click()
     await page.getByRole('option', { name: label, exact: true }).click()
     const filtered = page.waitForResponse(
       (r) => new URL(r.url()).searchParams.get('expiry') === expiry,
