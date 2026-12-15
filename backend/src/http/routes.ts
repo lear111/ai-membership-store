@@ -141,7 +141,10 @@ export function applicationRoutes(database: PrismaClient, env: Environment) {
       ),
     )
   })
-  router.use('/admin', subscriptionRoutes(database))
+  router.use(
+    '/admin',
+    subscriptionRoutes(database, env.EMAIL_NOTIFICATIONS_ENABLED === 'true'),
+  )
   router.use('/admin', adminOrderRoutes(database))
   router.get('/admin/users', async (request, response) => {
     response.json(

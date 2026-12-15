@@ -7,12 +7,16 @@ import {
   loadSubscription,
   previewDirectRenewal,
   eventLabels,
+  followUpLabels,
+  reminderLabel,
+  remainingTime,
   type Subscription,
   type SubscriptionEvent,
   type PageResult,
   type FormData,
 } from '../../api/subscriptions'
 import ProductFormInputs from '../../components/ProductFormInputs.vue'
+import SubscriptionOrderLinks from '../../components/SubscriptionOrderLinks.vue'
 import { adminName } from '../../stores/user-name'
 import { money, parsePrice, mask } from '../../stores/format'
 import { businessInput, businessUtc } from '../../stores/business-time'
@@ -23,8 +27,17 @@ const route = useRoute()
 const router = useRouter()
 const linkError = ref('')
 let openSequence = 0
+let listSequence = 0
+const sourceLabels = { ADMIN: '管理员', SYSTEM: '系统', ORDER: '订单' }
+const expiryLabels = {
+  ALL: '全部到期时间',
+  NEXT_24H: '24 小时内到期',
+  NEXT_48H: '48 小时内到期',
+  UPCOMING: '7 天内到期',
+  EXPIRED: '已过期',
+}
 
-const result = ref<PageResult<Subscription>>({
+const result = ref<PageResult<Subscription> & { serverNow?: string }>({
   items: [],
   total: 0,
   page: 1,
@@ -50,7 +63,8 @@ const users = ref<Customer[]>([]),
   filterUsers = ref<Customer[]>([]),
   filterProducts = ref<Product[]>([]),
   chosenProduct = ref<Product>()
-const mode = ref<'' | 'create' | 'detail' | 'edit' | 'renew' | 'terminate'>('')
+type Action = 'detail' | 'edit' | 'renew' | 'terminate' | 'followUp'
+const mode = ref<'' | 'create' | Action>('')
 const selected = ref<Subscription>(),
   events = ref<PageResult<SubscriptionEvent>>({
     items: [],
@@ -65,6 +79,8 @@ const form = reactive({
   expiresAt: '',
   price: '',
   note: '',
+  adminAlias: '',
+  followUpStatus: 'PENDING' as Subscription['followUpStatus'],
   reason: '',
   formData: {} as FormData,
 })
@@ -77,6 +93,7 @@ const title = computed(
       detail: '订阅详情',
       edit: '编辑订阅',
       renew: '直接续订',
+      followUp: '订阅跟进',
       terminate: '立即取消',
       '': '',
     })[mode.value],
@@ -87,7 +104,7 @@ const schema = computed(() =>
     : selected.value?.formSchemaSnapshot,
 )
 const eligible = (s: Subscription) =>
-  s.status === 'ACTIVE' && new Date(s.expiresAt).getTime() > Date.now()
+  s.status === 'ACTIVE' && s.remainingSeconds > 0
 const stamp = (iso: string) =>
   new Intl.DateTimeFormat('zh-CN', {
     timeZone: timezone.value,
@@ -102,6 +119,7 @@ function changePage(delta: number) {
   void load()
 }
 async function load(reset = false) {
+  const sequence = ++listSequence
   if (reset) page.value = 1
   loading.value = true
   error.value = ''
@@ -122,15 +140,42 @@ async function load(reset = false) {
     if (filters.from)
       query.set('from', businessUtc(filters.from, timezone.value))
     if (filters.to) query.set('to', businessUtc(filters.to, timezone.value))
-    result.value = await api<PageResult<Subscription>>(
+    const data = await api<PageResult<Subscription> & { serverNow: string }>(
       '/admin/subscriptions?' + query,
     )
+    if (sequence === listSequence) result.value = data
   } catch (e) {
-    error.value = (e as Error).message
+    if (sequence === listSequence) error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (sequence === listSequence) loading.value = false
   }
 }
+
+// 链接只保留公开筛选枚举，客户搜索词和订阅别名不写入浏览器地址。
+function applyFilters() {
+  const expiry = filters.expiry === 'ALL' ? undefined : filters.expiry
+  const status = filters.status || undefined
+  if (route.query.expiry === expiry && route.query.status === status)
+    return load(true)
+  return router.replace({
+    path: route.path,
+    query: { ...route.query, expiry, status },
+  })
+}
+
+watch(
+  [() => route.query.expiry, () => route.query.status],
+  ([expiry, status]) => {
+    filters.expiry =
+      typeof expiry === 'string' && Object.hasOwn(expiryLabels, expiry)
+        ? expiry
+        : 'ALL'
+    filters.status =
+      status === 'ACTIVE' || status === 'TERMINATED' ? status : ''
+    void load(true)
+  },
+  { immediate: true },
+)
 async function searchUsers(search = '', forCreation = true) {
   try {
     const items = (
@@ -220,11 +265,7 @@ async function history(eventPage = 1) {
     if (sequence === openSequence) formError.value = (e as Error).message
   }
 }
-async function open(
-  id: string,
-  action: 'detail' | 'edit' | 'renew' | 'terminate',
-  fromLink = false,
-) {
+async function open(id: string, action: Action, fromLink = false) {
   const sequence = ++openSequence
   formError.value = ''
   busy.value = true
@@ -246,6 +287,8 @@ async function open(
         : businessInput(current.expiresAt, timezone.value),
       price: String(current.renewalPriceFen / 100),
       note: current.note ?? '',
+      adminAlias: current.adminAlias ?? '',
+      followUpStatus: current.followUpStatus,
       reason: '',
       formData: structuredClone(toRaw(current.formData)),
     })
@@ -314,7 +357,23 @@ async function submit() {
       if (!selected.value) throw new Error('请重新加载订阅')
       path += '/' + selected.value.id
       const common = { version: selected.value.version, reason: form.reason }
-      if (mode.value === 'terminate') {
+      if (mode.value === 'followUp') {
+        method = 'PATCH'
+        path += '/follow-up'
+        if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(form.adminAlias))
+          throw new Error('订阅别名不能包含控制字符或换行')
+        const alias = form.adminAlias.trim() || null
+        const current = selected.value
+        body = {
+          version: current.version,
+          ...(alias !== current.adminAlias ? { adminAlias: alias } : {}),
+          ...(form.followUpStatus !== current.followUpStatus
+            ? { followUpStatus: form.followUpStatus }
+            : {}),
+        }
+        if (Object.keys(body).length === 1)
+          throw new Error('请修改订阅别名或跟进状态')
+      } else if (mode.value === 'terminate') {
         path += '/terminate'
         body = common
       } else if (mode.value === 'renew') {
@@ -362,7 +421,7 @@ async function submit() {
       lastKey = crypto.randomUUID()
     }
     await api(path, method, body, lastKey)
-    mode.value = ''
+    closeDialog(false)
     await load()
   } catch (e) {
     formError.value = (e as Error).message
@@ -372,7 +431,7 @@ async function submit() {
 }
 onMounted(async () => {
   await settings.load().catch(() => {})
-  await Promise.all([load(), searchUsers('', false), searchProducts('', false)])
+  await Promise.all([searchUsers('', false), searchProducts('', false)])
 })
 </script>
 <template>
@@ -387,17 +446,20 @@ onMounted(async () => {
       >
     </div>
     <p class="inline-note">
-      管理员直接维护订阅，不创建订单、不记录付款、不发送邮件。日期按
-      {{ timezone }} 展示和填写，到期时间需人工确认。
+      24 小时、48 小时和 7 天内到期仅列有效订阅，最近到期的排在前面。时间按
+      {{ timezone }} 显示。
+      <span v-if="result.serverNow"
+        >查询于 {{ stamp(result.serverNow) }}。</span
+      >
     </p>
     <p v-if="linkError" class="form-error" role="alert">{{ linkError }}</p>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
     <div class="panel">
-      <form class="toolbar subscription-filters" @submit.prevent="load(true)">
+      <form class="toolbar subscription-filters" @submit.prevent="applyFilters">
         <ElInput
           v-model="filters.search"
           aria-label="搜索订阅"
-          placeholder="备注、用户名、邮箱或商品"
+          placeholder="订阅别名、客户备注、用户名、邮箱或商品"
           clearable
         />
         <ElSelect
@@ -442,15 +504,22 @@ onMounted(async () => {
           aria-label="订阅来源"
           clearable
           placeholder="全部来源"
-          ><ElOption label="管理员" value="ADMIN" /><ElOption
-            label="系统"
-            value="SYSTEM"
-        /></ElSelect>
-        <ElSelect v-model="filters.expiry" aria-label="到期筛选"
-          ><ElOption label="全部到期时间" value="ALL" /><ElOption
-            label="7 天内到期"
-            value="UPCOMING" /><ElOption label="已过期" value="EXPIRED"
-        /></ElSelect>
+        >
+          <ElOption
+            v-for="(label, key) in sourceLabels"
+            :key="key"
+            :label="label"
+            :value="key"
+          />
+        </ElSelect>
+        <ElSelect v-model="filters.expiry" aria-label="到期筛选">
+          <ElOption
+            v-for="(label, key) in expiryLabels"
+            :key="key"
+            :label="label"
+            :value="key"
+          />
+        </ElSelect>
         <ElInput
           v-model="filters.from"
           type="datetime-local"
@@ -463,24 +532,30 @@ onMounted(async () => {
         <ElButton native-type="submit" :loading="loading">查询</ElButton>
       </form>
       <div class="table-scroll" :aria-busy="loading">
-        <table>
+        <table class="operations-table">
           <thead>
             <tr>
-              <th>客户 / 订阅 ID</th>
-              <th>商品快照</th>
-              <th>到期时间</th>
-              <th>续订价格</th>
-              <th>状态 / 来源</th>
+              <th>客户 / 订阅别名</th>
+              <th>商品 / 续订价</th>
+              <th>到期时间 / 状态</th>
+              <th>原始订单 / 续费订单</th>
+              <th>人工跟进 / 客户提醒</th>
               <th class="align-right">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="s in result.items" :key="s.id">
-              <td>
-                <strong>{{ adminName(s.user) }}</strong><small>{{
-                  mask(s.user.loginEmail)
-                }}</small
-                ><small>{{ s.id }}</small>
+            <tr
+              v-for="s in result.items"
+              :key="s.id"
+              :data-subscription-id="s.id"
+            >
+              <td class="identity">
+                <strong>{{ adminName(s.user) }}</strong>
+                <small v-if="s.adminAlias" class="alias"
+                  >别名 · {{ s.adminAlias }}</small
+                >
+                <small>{{ mask(s.user.loginEmail) }}</small>
+                <small>{{ s.id }}</small>
               </td>
               <td>
                 <strong>{{ s.productNameSnapshot }}</strong><small
@@ -489,42 +564,63 @@ onMounted(async () => {
                     · 商品已归档</span
                   ></small
                 >
+                <small
+                  >续订 {{ money(s.renewalPriceFen) }} ·
+                  {{ sourceLabels[s.sourceType] }}</small
+                >
               </td>
-              <td>{{ stamp(s.expiresAt) }}</td>
-              <td>{{ money(s.renewalPriceFen) }}</td>
               <td>
-                <span :class="['badge', eligible(s) ? 'green' : 'gray']">{{
-                  s.status === 'TERMINATED'
-                    ? '已终止'
-                    : eligible(s)
-                      ? '有效'
-                      : '已过期'
-                }}</span><small>{{
-                  s.sourceType === 'ADMIN' ? '管理员' : '系统'
-                }}</small>
+                {{ stamp(s.expiresAt) }}
+                <small
+                  :class="{
+                    urgent: eligible(s) && s.remainingSeconds <= 86400,
+                  }"
+                >
+                  {{
+                    s.status === 'TERMINATED'
+                      ? '已终止'
+                      : remainingTime(s.remainingSeconds)
+                  }}
+                </small>
+                <span v-if="eligible(s)" class="badge green">有效</span>
+              </td>
+              <td><SubscriptionOrderLinks :subscription="s" /></td>
+              <td>
+                <strong>{{ followUpLabels[s.followUpStatus] }}</strong>
+                <small
+                  >客户提醒 · {{ reminderLabel(s.customerReminder) }}</small
+                >
               </td>
               <td class="align-right">
-                <ElButton link type="primary" @click="open(s.id, 'detail')"
-                  >详情</ElButton
-                ><ElButton
-                  v-if="eligible(s)"
-                  link
-                  type="primary"
-                  @click="open(s.id, 'edit')"
-                  >编辑</ElButton
-                ><ElButton
-                  v-if="eligible(s) && !s.product.archivedAt"
-                  link
-                  type="primary"
-                  @click="open(s.id, 'renew')"
-                  >直接续订</ElButton
-                ><ElButton
-                  v-if="s.status === 'ACTIVE'"
-                  link
-                  type="danger"
-                  @click="open(s.id, 'terminate')"
-                  >立即取消</ElButton
-                >
+                <div class="row-actions">
+                  <ElButton link type="primary" @click="open(s.id, 'detail')"
+                    >详情</ElButton
+                  ><ElButton
+                    v-if="eligible(s)"
+                    link
+                    type="primary"
+                    @click="open(s.id, 'followUp')"
+                    >跟进</ElButton
+                  ><ElButton
+                    v-if="eligible(s)"
+                    link
+                    type="primary"
+                    @click="open(s.id, 'edit')"
+                    >编辑</ElButton
+                  ><ElButton
+                    v-if="eligible(s) && !s.product.archivedAt"
+                    link
+                    type="primary"
+                    @click="open(s.id, 'renew')"
+                    >直接续订</ElButton
+                  ><ElButton
+                    v-if="s.status === 'ACTIVE'"
+                    link
+                    type="danger"
+                    @click="open(s.id, 'terminate')"
+                    >立即取消</ElButton
+                  >
+                </div>
               </td>
             </tr>
           </tbody>
@@ -534,7 +630,7 @@ onMounted(async () => {
         未找到订阅
       </div>
       <div class="table-footer pagination">
-        <span>本地数据库 · {{ result.total }} 条</span>
+        <span>共 {{ result.total }} 条</span>
         <div>
           <ElButton :disabled="page <= 1 || loading" @click="changePage(-1)"
             >上一页</ElButton
@@ -567,12 +663,48 @@ onMounted(async () => {
             <dd>{{ adminName(selected.user) }}</dd>
           </div>
           <div>
+            <dt>订阅别名</dt>
+            <dd>{{ selected.adminAlias || '未设置' }}</dd>
+          </div>
+          <div>
+            <dt>人工跟进</dt>
+            <dd>
+              {{ followUpLabels[selected.followUpStatus] }}
+              <ElButton
+                v-if="eligible(selected)"
+                :disabled="busy"
+                link
+                type="primary"
+                @click="open(selected.id, 'followUp')"
+                >跟进</ElButton
+              >
+            </dd>
+          </div>
+          <div>
+            <dt>当期客户提醒</dt>
+            <dd>
+              {{ reminderLabel(selected.customerReminder) }}
+              <span v-if="selected.customerReminder.acceptedAt">
+                · {{ stamp(selected.customerReminder.acceptedAt) }}</span
+              >
+            </dd>
+          </div>
+          <div>
+            <dt>关联订单</dt>
+            <dd><SubscriptionOrderLinks :subscription="selected" /></dd>
+          </div>
+          <div>
             <dt>开始时间</dt>
             <dd>{{ stamp(selected.startedAt) }}</dd>
           </div>
           <div>
             <dt>到期时间</dt>
-            <dd>{{ stamp(selected.expiresAt) }}</dd>
+            <dd>
+              {{ stamp(selected.expiresAt) }}
+              <span v-if="eligible(selected)"
+                >· {{ remainingTime(selected.remainingSeconds) }}</span
+              >
+            </dd>
           </div>
           <div>
             <dt>续订价格</dt>
@@ -599,7 +731,7 @@ onMounted(async () => {
           </div>
           <div>
             <dt>来源</dt>
-            <dd>{{ selected.sourceType }}</dd>
+            <dd>{{ sourceLabels[selected.sourceType] }}</dd>
           </div>
         </dl>
         <p v-if="selected.product.archivedAt" class="inline-note">
@@ -620,7 +752,7 @@ onMounted(async () => {
             :model-value="selected.formData"
             disabled
         /></ElForm>
-        <p>备注：{{ selected.note || '无' }}</p>
+        <p>内部备注：{{ selected.note || '无' }}</p>
         <h3>操作历史</h3>
         <p class="muted">
           历史保留时间、原因、版本和金额；服务信息与备注内容脱敏。
@@ -719,6 +851,29 @@ onMounted(async () => {
         <p v-if="mode === 'terminate'" class="inline-note">
           立即终止当前订阅，不可恢复，也不会退款或创建付款记录。
         </p>
+        <template v-else-if="mode === 'followUp'">
+          <p class="muted">仅管理员可见。续订成功后恢复为待联系，保留别名。</p>
+          <ElFormItem label="订阅别名">
+            <ElInput
+              v-model="form.adminAlias"
+              aria-label="订阅别名"
+              maxlength="80"
+              show-word-limit
+              clearable
+              placeholder="用于区分同一客户的不同订阅"
+            />
+          </ElFormItem>
+          <ElFormItem label="人工跟进">
+            <ElRadioGroup v-model="form.followUpStatus" aria-label="人工跟进">
+              <ElRadio
+                v-for="(label, key) in followUpLabels"
+                :key="key"
+                :value="key"
+                >{{ label }}</ElRadio
+              >
+            </ElRadioGroup>
+          </ElFormItem>
+        </template>
         <template v-else>
           <div class="form-grid">
             <ElFormItem
@@ -763,7 +918,9 @@ onMounted(async () => {
                 aria-label="订阅备注" /></ElFormItem
           ></template>
         </template>
-        <ElFormItem v-if="mode !== 'create'" label="操作原因"
+        <ElFormItem
+          v-if="mode !== 'create' && mode !== 'followUp'"
+          label="操作原因"
           ><ElInput
             v-model="form.reason"
             aria-label="订阅操作原因"
@@ -780,10 +937,86 @@ onMounted(async () => {
               ? '确认立即取消'
               : mode === 'renew'
                 ? '确认直接续订'
-                : '保存订阅'
+                : mode === 'followUp'
+                  ? '保存跟进'
+                  : '保存订阅'
           }}</ElButton
         >
       </ElForm>
     </ElDialog>
   </section>
 </template>
+
+<style scoped>
+.operations-table {
+  table-layout: fixed;
+  white-space: normal;
+  line-height: 1.55;
+}
+.operations-table th,
+.operations-table td {
+  padding: 14px 12px;
+  overflow-wrap: anywhere;
+}
+.operations-table th:first-child {
+  width: 19%;
+}
+.operations-table th:last-child {
+  width: 150px;
+}
+.operations-table small {
+  color: #64748b;
+  font-size: 12px;
+}
+.operations-table .alias {
+  color: #40567a;
+  font-weight: 600;
+}
+.operations-table .urgent {
+  color: #b54708;
+  font-weight: 600;
+}
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  justify-content: flex-end;
+}
+.row-actions .el-button {
+  margin: 0;
+}
+@media (max-width: 1100px) {
+  .operations-table,
+  .operations-table tbody {
+    display: block;
+  }
+  .operations-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .operations-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    padding: 18px;
+    border-top: 1px solid var(--border);
+  }
+  .operations-table td {
+    padding: 0;
+    border: none;
+  }
+  .operations-table .identity,
+  .operations-table td:last-child {
+    grid-column: 1 / -1;
+  }
+  .row-actions {
+    justify-content: flex-start;
+  }
+  .row-actions .el-button {
+    min-height: 36px;
+  }
+}
+</style>
