@@ -84,6 +84,7 @@ test('administrator template IDs opt in independently without mixing old and new
     ['ADMIN_ORDER_PAYMENT_CLAIMED', 239372, 1],
     ['ADMIN_RENEWAL_PAYMENT_CLAIMED', 239373, 2],
     ['ADMIN_SUBSCRIPTION_EXPIRY_REMINDER', 239374, 3],
+    ['ADMIN_SUBSCRIPTION_EXPIRY_URGENT', 239374, 3],
   ] as const
   for (const [kind, oldId, syntheticTestId] of cases) {
     const legacy = { subject: '旧主题', fields: { old_key: '旧变量' } }
@@ -97,7 +98,11 @@ test('administrator template IDs opt in independently without mixing old and new
     })
     const sendNew = tencentSesSender('fixture-id', 'fixture-key', {
       request,
-      adminTemplates: { [kind]: syntheticTestId },
+      adminTemplates: {
+        [kind === 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT'
+          ? 'ADMIN_SUBSCRIPTION_EXPIRY_REMINDER'
+          : kind]: syntheticTestId,
+      },
     })
     await sendLegacy(candidate)
     await sendNew(candidate)

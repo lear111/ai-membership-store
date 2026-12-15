@@ -271,9 +271,73 @@ test('customer cannot use the admin email link or read their private label', asy
   )
   expect(forbidden.status()).toBe(403)
   expect(await forbidden.text()).not.toContain(label)
+  expect((await page.request.get('/api/v1/admin/notifications')).status()).toBe(
+    403,
+  )
   const owned = await page.request.get(
     '/api/v1/customer/subscriptions/' + subscription.id,
   )
   expect(owned.ok()).toBe(true)
   expect(await owned.text()).not.toContain(label)
+})
+
+test('administrators can search the read-only email history and follow its order and subscription links', async ({
+  page,
+  context,
+}) => {
+  const f = await renewalFixture(db)
+  const admin = await db.user.findFirstOrThrow({
+    where: { role: 'ADMIN', status: 'ACTIVE' },
+  })
+  await signIn(context, admin.id)
+  const order = await db.order.create({
+    data: f.orderData({ paymentStatus: 'PENDING_VERIFICATION' }),
+  })
+  const job = {
+    kind: 'ADMIN_SUBSCRIPTION_EXPIRY_URGENT' as const,
+    recipientId: admin.id,
+    referenceId: f.subscription.id,
+    relatedOrderId: order.id,
+    attempts: 1,
+  }
+  await db.emailNotification.createMany({
+    data: [
+      {
+        ...job,
+        status: 'ACCEPTED',
+        acceptedAt: new Date(),
+        providerMessageId: 'private-details',
+      },
+      {
+        ...job,
+        cycle: 'previous',
+        status: 'SKIPPED',
+        lastError: 'CYCLE_ENDED',
+      },
+    ],
+  })
+  await page.goto('/admin/notifications')
+  await expect(page.getByRole('heading', { name: '邮件记录' })).toBeVisible()
+  await expect(page.getByText(/已受理表示邮件服务商已接收请求/)).toBeVisible()
+  const search = page.getByRole('textbox', { name: '关联订单号' })
+  await search.fill(order.orderNo)
+  await page.getByRole('button', { name: '查询' }).click()
+  const rows = page.getByRole('row').filter({ hasText: order.orderNo })
+  await expect(rows).toHaveCount(2)
+  await expect(rows.filter({ hasText: '已跳过' })).toContainText('本期已结束')
+  const accepted = rows.filter({ hasText: '已受理' })
+  await expect(accepted).toContainText('6 小时紧急提醒')
+  await expect(accepted.getByRole('link', { name: /续费单/ })).toHaveAttribute(
+    'href',
+    '/admin/orders?orderId=' + order.id,
+  )
+  await expect(accepted.getByRole('link', { name: /订阅/ })).toHaveAttribute(
+    'href',
+    adminSubscriptionLink(f.subscription.id),
+  )
+  await expect(page.getByText('private-details')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /重发/ })).toHaveCount(0)
+  await search.fill(randomUUID())
+  await page.getByRole('button', { name: '查询' }).click()
+  await expect(page.getByText('暂无符合条件的邮件记录')).toBeVisible()
 })

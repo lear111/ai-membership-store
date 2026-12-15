@@ -4,6 +4,7 @@ import {
   Package,
   ReceiptText,
   CalendarDays,
+  Mail,
   UsersRound,
   Settings2,
   ArrowUpRight,
@@ -42,6 +43,7 @@ const nav = [
   { path: '/admin/products', text: '商品管理', icon: Package },
   { path: '/admin/orders', text: '订单管理', icon: ReceiptText },
   { path: '/admin/subscriptions', text: '订阅管理', icon: CalendarDays },
+  { path: '/admin/notifications', text: '邮件记录', icon: Mail },
   { path: '/admin/users', text: '用户管理', icon: UsersRound },
   { path: '/admin/settings', text: '系统设置', icon: Settings2 },
 ]
